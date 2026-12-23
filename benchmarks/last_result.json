@@ -1,0 +1,32 @@
+{
+  "events_sent": 50000,
+  "producer_seconds": 9.7,
+  "end_to_end_seconds": 275.0,
+  "end_to_end_events_per_sec": 181.8,
+  "silver_rows": 46722,
+  "microbatch_p95_ms": {
+    "bronze": {
+      "batches_sampled": 6,
+      "p95_ms": 41380
+    },
+    "silver": {
+      "batches_sampled": 6,
+      "p95_ms": 47639
+    },
+    "gold": {
+      "batches_sampled": 3,
+      "p95_ms": 70421
+    }
+  },
+  "silver_files_before_optimize": 24,
+  "silver_files_after_optimize": 1,
+  "query_median_ms_before_optimize": {
+    "filter_category_date": 828.6,
+    "group_by_category": 1075.3
+  },
+  "query_median_ms_after_optimize": {
+    "filter_category_date": 489.5,
+    "group_by_category": 795.2
+  },
+  "machine_note": "14 logical CPUs, Spark local[*], Windows, single-node Kafka"
+}

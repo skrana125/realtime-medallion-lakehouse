@@ -1,0 +1,180 @@
+"""Streamlit UI to run and inspect the medallion pipeline. Start with: streamlit run src/dashboard.py"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pandas as pd
+import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import config  # noqa: E402
+import llm  # noqa: E402
+
+PY = sys.executable
+SRC = Path(__file__).resolve().parent
+LOG_DIR = config.DATA_DIR / "logs"
+PID_DIR = config.DATA_DIR / "pids"
+STREAMS = {"bronze": "bronze_stream.py", "silver": "silver_stream.py", "gold": "gold_stream.py"}
+
+st.set_page_config(page_title="Medallion Lakehouse", layout="wide")
+
+
+def _pid_file(name: str) -> Path:
+    return PID_DIR / f"{name}.pid"
+
+
+def _alive(pid: int) -> bool:
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+    return str(pid) in out
+
+
+def is_running(name: str) -> bool:
+    f = _pid_file(name)
+    return f.exists() and _alive(int(f.read_text().strip()))
+
+
+def start_stream(name: str) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    PID_DIR.mkdir(parents=True, exist_ok=True)
+    log = open(LOG_DIR / f"{name}.log", "ab")
+    proc = subprocess.Popen(
+        [PY, str(SRC / STREAMS[name])], stdout=log, stderr=subprocess.STDOUT, cwd=str(config.BASE_DIR)
+    )
+    _pid_file(name).write_text(str(proc.pid))
+
+
+def stop_stream(name: str) -> None:
+    f = _pid_file(name)
+    if f.exists():
+        subprocess.run(["taskkill", "/PID", f.read_text().strip(), "/T", "/F"], capture_output=True)
+        f.unlink()
+
+
+def tail(name: str, lines: int = 15) -> str:
+    f = LOG_DIR / f"{name}.log"
+    if not f.exists():
+        return "(no log yet)"
+    text = f.read_text(errors="replace").splitlines()
+    text = [t for t in text if "BlockManager" not in t and "Inbox" not in t and not t.startswith("\tat ")]
+    return "\n".join(text[-lines:])
+
+
+@st.cache_resource(show_spinner="Starting Spark session for the UI ...")
+def get_spark():
+    return config.build_spark_session("LakehouseDashboard")
+
+
+def read_table(path: str):
+    try:
+        return get_spark().read.format("delta").load(path)
+    except Exception:
+        return None
+
+
+st.title("Real-Time Medallion Lakehouse")
+st.caption(f"Kafka: {config.KAFKA_BOOTSTRAP_SERVERS} | topic: {config.KAFKA_TOPIC} | data: {config.DATA_DIR}")
+
+with st.sidebar:
+    st.header("Pipeline")
+    for name in STREAMS:
+        running = is_running(name)
+        st.write(f"**{name}**: {'running' if running else 'stopped'}")
+    c1, c2 = st.columns(2)
+    if c1.button("Start all", type="primary", use_container_width=True):
+        for name in STREAMS:
+            if not is_running(name):
+                start_stream(name)
+        st.rerun()
+    if c2.button("Stop all", use_container_width=True):
+        for name in STREAMS:
+            stop_stream(name)
+        st.rerun()
+
+    st.header("Gemini key (optional)")
+    st.caption("Used only in this session. Without it the app falls back to Ollama.")
+    st.session_state["gemini_key"] = st.text_input("GEMINI_API_KEY", type="password") or None
+
+tab_send, tab_data, tab_alerts, tab_quality, tab_logs = st.tabs(
+    ["Send test data", "Layer counts", "Alerts + LLM", "Quality checks", "Logs"]
+)
+
+with tab_send:
+    with st.form("producer"):
+        events = st.number_input("Events", 10, 100000, 500, step=100)
+        rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
+        a, b, c, d = st.columns(4)
+        malformed = a.slider("Malformed", 0.0, 0.5, 0.02, 0.01)
+        duplicate = b.slider("Duplicate", 0.0, 0.5, 0.03, 0.01)
+        late = c.slider("Late", 0.0, 0.5, 0.03, 0.01)
+        spike = d.slider("Spike", 0.0, 0.5, 0.05, 0.01)
+        submitted = st.form_submit_button("Send events", type="primary")
+    if submitted:
+        cmd = [
+            PY, str(SRC / "producer.py"), "--events", str(events), "--rate", str(rate),
+            "--malformed", str(malformed), "--duplicate", str(duplicate),
+            "--late", str(late), "--spike", str(spike),
+        ]
+        with st.spinner("Sending ..."):
+            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR))
+        st.code((res.stdout + res.stderr).strip()[-1500:] or "(no output)")
+
+with tab_data:
+    if st.button("Refresh counts"):
+        pass
+    cols = st.columns(4)
+    for col, (label, path) in zip(
+        cols,
+        [
+            ("Bronze events", config.BRONZE_EVENTS_PATH),
+            ("Quarantine", config.BRONZE_QUARANTINE_PATH),
+            ("Silver events", config.SILVER_EVENTS_PATH),
+            ("Gold alerts", config.GOLD_ALERTS_PATH),
+        ],
+    ):
+        df = read_table(path)
+        col.metric(label, "n/a" if df is None else f"{df.count():,}", border=True)
+    gold = read_table(config.GOLD_METRICS_PATH)
+    if gold is not None:
+        st.subheader("Latest gold category windows")
+        st.dataframe(gold.orderBy("window_start", ascending=False).limit(50).toPandas(), use_container_width=True)
+    quarantine = read_table(config.BRONZE_QUARANTINE_PATH)
+    if quarantine is not None:
+        st.subheader("Quarantined records")
+        st.dataframe(
+            quarantine.select("raw_payload", "error_reason", "kafka_offset").limit(20).toPandas(),
+            use_container_width=True,
+        )
+
+with tab_alerts:
+    alerts = read_table(config.GOLD_ALERTS_PATH)
+    if alerts is None or alerts.isEmpty():
+        st.info("No alerts yet. Start the pipeline and send data with a few spikes.")
+    else:
+        pdf = alerts.orderBy("window_start", ascending=False).limit(100).toPandas()
+        st.dataframe(pdf, use_container_width=True)
+        idx = st.selectbox("Alert to explain", pdf.index, format_func=lambda i: f"{pdf.loc[i, 'window_start']} | {pdf.loc[i, 'category']} | {pdf.loc[i, 'alert_reason']}")
+        if st.button("Explain with LLM (Gemini, fallback Ollama)"):
+            alert = json.loads(pdf.loc[idx].to_json(date_format="iso"))
+            with st.spinner("Asking LLM ..."):
+                text, provider = llm.explain_alert(alert, st.session_state.get("gemini_key"))
+            st.caption(f"Answered by: **{provider}**")
+            st.write(text)
+
+with tab_quality:
+    if st.button("Run quality checks", type="primary"):
+        report = config.DATA_DIR / "quality_report.json"
+        with st.spinner("Running checks ..."):
+            res = subprocess.run(
+                [PY, str(SRC / "quality_checks.py"), "--report-path", str(report)],
+                capture_output=True, text=True, cwd=str(config.BASE_DIR),
+            )
+        st.success("All checks passed") if res.returncode == 0 else st.error("Some checks failed")
+        st.code("\n".join(l for l in res.stdout.splitlines() if "BlockManager" not in l)[-3000:])
+
+with tab_logs:
+    for name in STREAMS:
+        st.subheader(name)
+        st.code(tail(name))

@@ -8,3 +8,11 @@ metastore_db/
 derby.log
 .idea/
 .vscode/
+lakehouse_data*/
+.tools/
+*.egg-info/
+.env
+bench.out
+bench.err
+ui.out
+ui.err
