@@ -96,6 +96,8 @@ with st.sidebar:
     st.header("Gemini key (optional)")
     st.caption("Used only in this session. Without it the app falls back to Ollama.")
     st.session_state["gemini_key"] = st.text_input("GEMINI_API_KEY", type="password") or None
+    st.caption("Fallback: Ollama Cloud key (or leave empty to use local Ollama).")
+    st.session_state["ollama_key"] = st.text_input("OLLAMA_API_KEY", type="password") or None
 
 tab_send, tab_data, tab_alerts, tab_quality, tab_logs = st.tabs(
     ["Send test data", "Layer counts", "Alerts + LLM", "Quality checks", "Logs"]
@@ -159,7 +161,7 @@ with tab_alerts:
         if st.button("Explain with LLM (Gemini, fallback Ollama)"):
             alert = json.loads(pdf.loc[idx].to_json(date_format="iso"))
             with st.spinner("Asking LLM ..."):
-                text, provider = llm.explain_alert(alert, st.session_state.get("gemini_key"))
+                text, provider = llm.explain_alert(alert, st.session_state.get("gemini_key"), st.session_state.get("ollama_key"))
             st.caption(f"Answered by: **{provider}**")
             st.write(text)
 
