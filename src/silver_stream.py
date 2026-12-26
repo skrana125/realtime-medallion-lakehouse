@@ -1,3 +1,4 @@
+import logging
 import time
 
 from delta.tables import DeltaTable
@@ -5,14 +6,16 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
 
+import config
 from config import (
     BRONZE_EVENTS_PATH,
-    CHECKPOINT_DIR,
+    SILVER_CHECKPOINT,
     SILVER_EVENTS_PATH,
     TRIGGER_INTERVAL,
-    WATERMARK_DELAY,
     build_spark_session,
 )
+
+log = logging.getLogger("silver")
 
 
 def init_silver_table(spark: SparkSession) -> None:
@@ -65,7 +68,7 @@ def upsert_silver_batch(batch_df: DataFrame, batch_id: int) -> None:
         .whenNotMatchedInsertAll()
         .execute()
     )
-    print(f"[Silver batch {batch_id}] new unique events in batch: {deduped.count()}")
+    log.info("silver batch merged", extra={"batch_id": batch_id})
 
 
 def wait_for_delta_table(spark: SparkSession, path: str, poll_seconds: int = 5) -> None:
@@ -76,29 +79,31 @@ def wait_for_delta_table(spark: SparkSession, path: str, poll_seconds: int = 5) 
                 return
         except Exception:
             pass
-        print(f"Waiting for upstream Delta table at {path} ...", flush=True)
+        log.info(f"waiting for upstream Delta table at {path}")
         time.sleep(poll_seconds)
 
 
-def main() -> None:
-    spark = build_spark_session("SilverCuratedStream")
+def start_silver(spark: SparkSession, trigger_interval: str = TRIGGER_INTERVAL):
     init_silver_table(spark)
     wait_for_delta_table(spark, BRONZE_EVENTS_PATH)
 
-    bronze_stream = (
-        spark.readStream.format("delta")
-        .load(BRONZE_EVENTS_PATH)
-        .withWatermark("event_ts", WATERMARK_DELAY)
-        .dropDuplicates(["event_id", "event_ts"])
-    )
-
-    query = (
+    # No watermark/dropDuplicates here: that state would silently drop events later than the
+    # watermark. The MERGE on event_id is the single, unbounded-window dedup mechanism.
+    bronze_stream = spark.readStream.format("delta").load(BRONZE_EVENTS_PATH)
+    return (
         bronze_stream.writeStream.foreachBatch(upsert_silver_batch)
-        .option("checkpointLocation", str(CHECKPOINT_DIR / "silver"))
-        .trigger(processingTime=TRIGGER_INTERVAL)
+        .option("checkpointLocation", str(SILVER_CHECKPOINT))
+        .trigger(processingTime=trigger_interval)
         .start()
     )
-    query.awaitTermination()
+
+
+def main() -> None:
+    config.setup_logging("silver")
+    spark = build_spark_session("SilverCuratedStream")
+    query = start_silver(spark)
+    config.attach_progress_logger(spark, "silver")
+    config.run_until_stopped(spark, query)
 
 
 if __name__ == "__main__":

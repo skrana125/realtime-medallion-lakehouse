@@ -1,6 +1,9 @@
-from pyspark.sql import DataFrame
+import logging
+
+from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+import config
 from config import (
     BRONZE_EVENTS_PATH,
     BRONZE_QUARANTINE_PATH,
@@ -8,12 +11,44 @@ from config import (
     EVENT_SCHEMA,
     KAFKA_BOOTSTRAP_SERVERS,
     KAFKA_TOPIC,
+    MAX_OFFSETS_PER_TRIGGER,
     TRIGGER_INTERVAL,
     build_spark_session,
+    checkpoint_app_id,
 )
 
+log = logging.getLogger("bronze")
 
-def route_bronze_batch(batch_df: DataFrame, batch_id: int) -> None:
+BRONZE_EVENTS_COLUMNS = [
+    "event_id",
+    "user_id",
+    "event_ts",
+    "event_type",
+    "category",
+    "device_id",
+    "amount",
+    "kafka_topic",
+    "kafka_partition",
+    "kafka_offset",
+    "kafka_ts",
+    "ingest_ts",
+    "raw_payload",
+]
+
+
+def _idempotent_append(df: DataFrame, path: str, app_id: str, batch_id: int) -> None:
+    """Append with a Delta (txnAppId, txnVersion) pair so a replayed micro-batch is skipped, not duplicated."""
+    (
+        df.write.format("delta")
+        .mode("append")
+        .option("txnAppId", app_id)
+        .option("txnVersion", batch_id)
+        .option("mergeSchema", "true")
+        .save(path)
+    )
+
+
+def route_bronze_batch(batch_df: DataFrame, batch_id: int, app_id: str = "bronze") -> None:
     if batch_df.isEmpty():
         return
 
@@ -54,6 +89,7 @@ def route_bronze_batch(batch_df: DataFrame, batch_id: int) -> None:
             "kafka_offset",
             "kafka_ts",
             "ingest_ts",
+            "raw_payload",
         )
         quarantine_df = parsed.filter(~F.col("is_valid")).select(
             "raw_payload",
@@ -65,38 +101,39 @@ def route_bronze_batch(batch_df: DataFrame, batch_id: int) -> None:
             F.lit("SCHEMA_OR_REQUIRED_FIELD_FAILURE").alias("error_reason"),
         )
 
-        valid_count = valid_df.count()
-        bad_count = quarantine_df.count()
-
-        if valid_count > 0:
-            valid_df.write.format("delta").mode("append").save(BRONZE_EVENTS_PATH)
-        if bad_count > 0:
-            quarantine_df.write.format("delta").mode("append").save(BRONZE_QUARANTINE_PATH)
-
-        print(f"[Bronze batch {batch_id}] valid={valid_count}, quarantined={bad_count}")
+        # Always write both tables (empty appends are cheap) so the txn version advances in lockstep
+        _idempotent_append(valid_df, BRONZE_EVENTS_PATH, f"{app_id}-events", batch_id)
+        _idempotent_append(quarantine_df, BRONZE_QUARANTINE_PATH, f"{app_id}-quarantine", batch_id)
+        log.info("bronze batch written", extra={"batch_id": batch_id})
     finally:
         parsed.unpersist()
 
 
-def main() -> None:
-    spark = build_spark_session("BronzeIngestionStream")
-
+def start_bronze(spark: SparkSession, trigger_interval: str = TRIGGER_INTERVAL):
     kafka_stream = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
         .option("subscribe", KAFKA_TOPIC)
         .option("startingOffsets", "earliest")
         .option("failOnDataLoss", "false")
+        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
         .load()
     )
-
-    query = (
-        kafka_stream.writeStream.foreachBatch(route_bronze_batch)
+    app_id = checkpoint_app_id("bronze")
+    return (
+        kafka_stream.writeStream.foreachBatch(lambda df, bid: route_bronze_batch(df, bid, app_id))
         .option("checkpointLocation", str(CHECKPOINT_DIR / "bronze"))
-        .trigger(processingTime=TRIGGER_INTERVAL)
+        .trigger(processingTime=trigger_interval)
         .start()
     )
-    query.awaitTermination()
+
+
+def main() -> None:
+    config.setup_logging("bronze")
+    spark = build_spark_session("BronzeIngestionStream")
+    query = start_bronze(spark)
+    config.attach_progress_logger(spark, "bronze")
+    config.run_until_stopped(spark, query)
 
 
 if __name__ == "__main__":

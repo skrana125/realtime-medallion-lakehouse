@@ -3,6 +3,7 @@
 Runs in an isolated data dir and Kafka topic so it never touches the demo data.
 Usage: python benchmarks/run_benchmark.py --events 50000
 """
+
 import argparse
 import json
 import os
@@ -20,10 +21,10 @@ os.environ["KAFKA_TOPIC"] = f"bench.{RUN_ID}"
 sys.path.insert(0, str(ROOT / "src"))
 
 import config  # noqa: E402
-from bronze_stream import route_bronze_batch  # noqa: E402
-from gold_stream import init_gold_tables, upsert_gold_batch  # noqa: E402
-from pyspark.sql import functions as F  # noqa: E402
-from silver_stream import init_silver_table, upsert_silver_batch, wait_for_delta_table  # noqa: E402
+from bronze_stream import start_bronze  # noqa: E402
+from evaluate_alerts import evaluate  # noqa: E402
+from gold_stream import start_gold  # noqa: E402
+from silver_stream import start_silver, wait_for_delta_table  # noqa: E402
 
 
 def p95(values: list[float]) -> float:
@@ -51,61 +52,23 @@ def main() -> None:
     args = ap.parse_args()
 
     spark = config.build_spark_session("Benchmark")
-    init_silver_table(spark)
-    init_gold_tables(spark)
-    ckpt = config.CHECKPOINT_DIR
 
     start = time.perf_counter()
     prod = subprocess.run(
         [sys.executable, str(ROOT / "src" / "producer.py"), "--events", str(args.events), "--rate", "0"],
-        capture_output=True, text=True, env=os.environ,
+        capture_output=True,
+        text=True,
+        env=os.environ,
     )
     produce_s = time.perf_counter() - start
     print(prod.stdout.strip().splitlines()[-1] if prod.stdout.strip() else prod.stderr[-500:])
-    kafka_stream = (
-        spark.readStream.format("kafka")
-        .option("kafka.bootstrap.servers", config.KAFKA_BOOTSTRAP_SERVERS)
-        .option("subscribe", config.KAFKA_TOPIC)
-        .option("startingOffsets", "earliest")
-        .option("maxOffsetsPerTrigger", 10000)
-        .load()
-    )
-    bronze_q = (
-        kafka_stream.writeStream.foreachBatch(route_bronze_batch)
-        .option("checkpointLocation", str(ckpt / "bronze"))
-        .trigger(processingTime="2 seconds")
-        .start()
-    )
+
+    # The benchmark runs the exact stream definitions used in production (only the trigger differs)
+    bronze_q = start_bronze(spark, "2 seconds")
     wait_for_delta_table(spark, config.BRONZE_EVENTS_PATH)
-    silver_q = (
-        spark.readStream.format("delta").load(config.BRONZE_EVENTS_PATH)
-        .withWatermark("event_ts", config.WATERMARK_DELAY)
-        .dropDuplicates(["event_id", "event_ts"])
-        .writeStream.foreachBatch(upsert_silver_batch)
-        .option("checkpointLocation", str(ckpt / "silver"))
-        .trigger(processingTime="2 seconds")
-        .start()
-    )
+    silver_q = start_silver(spark, "2 seconds")
     wait_for_delta_table(spark, config.SILVER_EVENTS_PATH)
-    gold_q = (
-        spark.readStream.format("delta").load(config.SILVER_EVENTS_PATH)
-        .withWatermark("event_ts", config.WATERMARK_DELAY)
-        .groupBy(F.window("event_ts", "1 minute"), "category")
-        .agg(
-            F.count("*").alias("event_count"),
-            F.sum("amount").alias("total_amount"),
-            F.avg("amount").alias("avg_amount"),
-            F.max("amount").alias("max_amount"),
-            F.stddev("amount").alias("stddev_amount"),
-        )
-        .writeStream.outputMode("update")
-        .foreachBatch(upsert_gold_batch)
-        .option("checkpointLocation", str(ckpt / "gold"))
-        .trigger(processingTime="2 seconds")
-        .start()
-    )
-
-
+    gold_q = start_gold(spark, "2 seconds")
     bronze_total = None
     deadline = time.time() + args.timeout
     last_silver, stable = -1, 0
@@ -126,13 +89,20 @@ def main() -> None:
         else:
             stable = 0
         last_silver = n
+    # Gold trails Silver by a few micro-batches; wait until it has consumed everything
+    while time.time() < deadline and (gold_q.status["isDataAvailable"] or gold_q.status["isTriggerActive"]):
+        time.sleep(2)
     end_to_end_s = time.perf_counter() - start
 
     durations = {}
     for name, q in (("bronze", bronze_q), ("silver", silver_q), ("gold", gold_q)):
         ms = [p["durationMs"]["triggerExecution"] for p in q.recentProgress if p.get("numInputRows", 0) > 0]
         # recentProgress keeps only the last 100 entries; that is enough for a burst of this size
-        durations[name] = {"batches_sampled": len(ms), "p95_ms": round(p95(ms), 1) if ms else None}
+        durations[name] = {
+            "batches_sampled": len(ms),
+            "p50_ms": round(statistics.median(ms), 1) if ms else None,
+            "p95_ms": round(p95(ms), 1) if ms else None,
+        }
     for q in (gold_q, silver_q, bronze_q):
         q.stop()
 
@@ -153,6 +123,7 @@ def main() -> None:
     silver_files_after = spark.sql(f"DESCRIBE DETAIL delta.`{config.SILVER_EVENTS_PATH}`").first()["numFiles"]
     after = {k: round(time_query(spark, v), 1) for k, v in queries.items()}
 
+    detection = evaluate(spark, config.GROUND_TRUTH_PATH)
     silver_rows = spark.read.format("delta").load(config.SILVER_EVENTS_PATH).count()
     result = {
         "events_sent": args.events,
@@ -160,6 +131,7 @@ def main() -> None:
         "end_to_end_seconds": round(end_to_end_s, 1),
         "end_to_end_events_per_sec": round(args.events / end_to_end_s, 1),
         "silver_rows": silver_rows,
+        "anomaly_detection": detection,
         "microbatch_p95_ms": durations,
         "silver_files_before_optimize": silver_files_before,
         "silver_files_after_optimize": silver_files_after,

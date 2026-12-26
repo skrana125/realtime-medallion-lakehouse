@@ -4,7 +4,14 @@ import llm
 
 
 def _alert():
-    return {"category": "gaming", "alert_reason": "HIGH_Z_SCORE_SPIKE", "max_amount": 900, "avg_amount": 60}
+    return {
+        "category": "gaming",
+        "alert_reason": "HIGH_Z_SCORE_SPIKE",
+        "user_id": "user_1",
+        "amount": 900,
+        "baseline_avg": 60,
+        "z_score": 6.1,
+    }
 
 
 def test_uses_gemini_when_available(monkeypatch):

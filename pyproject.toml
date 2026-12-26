@@ -20,4 +20,9 @@ dev = [
 testpaths = ["tests"]
 pythonpath = [".", "src"]
 
+[tool.ruff]
+line-length = 120
+target-version = "py310"
 
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

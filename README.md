@@ -1,4 +1,4 @@
-# Real-Time Medallion Lakehouse & Anomaly Detection Pipeline
+﻿# Real-Time Medallion Lakehouse & Anomaly Detection Pipeline
 
 Kafka (KRaft, 4.4.0) -> PySpark Structured Streaming -> Delta Lake (Bronze -> Silver -> Gold)
 with Liquid Clustering, rolling-window anomaly detection, a Streamlit test UI and an LLM
@@ -21,11 +21,14 @@ flowchart LR
     K --> B[bronze_stream.py]
     B --> BQ[(bronze quarantine)]
     B --> BE[(bronze events)]
-    BE --> S[silver_stream.py<br/>watermark + dedup + MERGE]
+    BE --> S[silver_stream.py<br/>in-batch dedup + insert-only MERGE]
     S --> SE[(silver events<br/>CLUSTER BY event_date, category)]
-    SE --> G[gold_stream.py<br/>1-min windows + z-score]
+    SE --> G[gold_stream.py<br/>1-min windows + per-event anomaly scoring]
     G --> GM[(gold category_metrics)]
-    G --> GA[(gold anomaly_alerts)]
+    G --> GA[(gold alerts)]
+    M[maintenance.py<br/>OPTIMIZE + VACUUM] -.scheduled.-> SE
+    M -.-> GM
+    EV[evaluate_alerts.py<br/>precision / recall] -.-> GA
     GA --> L[llm.py<br/>Gemini -> Ollama -> rule-based]
     QC[quality_checks.py] -.-> BE
     QC -.-> SE
@@ -73,41 +76,94 @@ Keys come from the environment (or the UI password box); nothing is stored.
 
 ### Config via environment
 
-`LAKEHOUSE_DATA_DIR`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`.
+Copy `.env.example`. Main variables: `LAKEHOUSE_DATA_DIR`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`,
+`WATERMARK_DELAY`, `TRIGGER_INTERVAL`, `MAX_OFFSETS_PER_TRIGGER`, `LOG_LEVEL`, and the alert
+thresholds (`ALERT_ZSCORE`, `ALERT_MIN_BASELINE_EVENTS`, `ALERT_AMOUNT_ABS`, `ALERT_BASELINE_MINUTES`,
+`USER_VELOCITY_WINDOW_SECONDS`, `USER_VELOCITY_THRESHOLD`).
+`make test | lint | quality | maintain | evaluate | bench | up | down` wrap the common commands.
 
+## How it works (design decisions)
+
+- **Bronze** is exactly-once: Kafka offsets are checkpointed, and each write carries a Delta
+  `txnAppId`/`txnVersion`, so a micro-batch replayed after a crash is skipped instead of appended
+  twice. The raw payload is kept. `maxOffsetsPerTrigger` bounds batch size after outages.
+- **Silver** dedups on `event_id` with an insert-only `MERGE` per micro-batch. There is deliberately
+  no `withWatermark` + `dropDuplicates` here: that state silently drops events that arrive later than
+  the watermark (the producer injects 3-8 min late events), which the earlier version did.
+- **Gold** scores each new event against the statistics of *earlier* events only (per-category
+  baseline over the previous 30 min, excluding the event itself), plus a per-user trailing 5-minute
+  spend alert that fires once, when the threshold is crossed. Each micro-batch recomputes the windows
+  it touches from Silver and MERGEs them, so replays and late events are idempotent.
+- **Maintenance** (`OPTIMIZE` + `VACUUM`, 7-day retention) lives in `src/maintenance.py`, run on a
+  schedule, so compaction never adds latency spikes to the streaming write path.
+- **Observability**: JSON logs (`timestamp, level, service, batch_id, row_count, duration_ms`) and a
+  `StreamingQueryListener` logging input/processed rows per second, batch duration and watermark.
+  `SIGINT`/`SIGTERM` stop the query cleanly.
+- The producer writes every injected spike to `lakehouse_data/ground_truth/spikes.jsonl`;
+  `src/evaluate_alerts.py` scores alerts against it.
+
+### Crash-recovery test
+
+Kill Silver mid-run, restart it, then check Silver for duplicates:
+
+```powershell
+python src\bronze_stream.py ; python src\silver_stream.py     # separate terminals
+python src\producer.py --events 30000 --rate 0
+# hard-kill the silver process once a few batches have committed, then start it again
+python src\silver_stream.py
+python src\quality_checks.py
+```
+
+Measured run (30,000 events, Silver force-killed mid-run and restarted): `unique_event_id: 0
+duplicates` and `silver = bronze_distinct = 28,596`.
 ## Tests
 
 ```powershell
 pytest
 ```
 
-Covers bronze routing/quarantine, silver idempotent MERGE, gold metrics + anomalies, and the
-LLM fallback chain (mocked). Each Spark test takes a while on Windows.
+Covers bronze routing/quarantine and replay idempotency, silver idempotent MERGE, the anomaly
+detector (baseline excludes the event itself, per-user velocity fires once), idempotent gold batches
+with late-event refresh, and the LLM fallback chain (mocked). CI runs ruff, pytest and
+`docker compose config` on every push. Each Spark test takes a while on Windows.
 
 ## Benchmark
 
-`python benchmarks\run_benchmark.py --events 50000` (isolated topic and data dir).
+`python benchmarks\run_benchmark.py --events 50000` (isolated topic and data dir; runs the same
+stream definitions as production, only the trigger is 2 s).
 
 Measured run (50,000 events, 14 logical CPUs, Spark `local[*]`, Windows, single-node Kafka,
-2 s trigger, 10k offsets per trigger; the producer sent 50k events in about 10 s):
+10k offsets per trigger; the producer sent 50k events in about 7 s):
 
 | Metric | Result |
 | ------ | ------ |
-| End-to-end events/sec (produce to silver settled) | about 182 (275 s total) |
-| Micro-batch p95 (trigger execution) | bronze 41 s, silver 48 s, gold 70 s |
-| Silver files before / after OPTIMIZE | 24 / 1 |
-| Filter query median before / after OPTIMIZE | 829 ms / 490 ms |
-| Group-by query median before / after OPTIMIZE | 1075 ms / 795 ms |
+| End-to-end events/sec (produce to gold settled) | 219 (229 s total) |
+| Micro-batch p50 / p95 (trigger execution) | bronze 27.5 s / 36.5 s, silver 20.6 s / 21.1 s, gold 41.2 s / 49.9 s |
+| Silver files before / after OPTIMIZE | 6 / 1 |
+| Filter query median before / after OPTIMIZE | 604 ms / 406 ms |
+| Group-by query median before / after OPTIMIZE | 745 ms / 519 ms |
+| Quarantined | about 2% (1,034 / 50,000 in the first run; 20/20 quality checks passed on that data) |
+| Silver duplicates | 0 (first run: silver rows = bronze distinct events, 0% dropped) |
+| Alert precision (amount-based) | 100% (612 / 612 flagged are injected spikes) |
+| Alert recall: all injected spikes / spikes > 200 | 63.9% / 72.9% |
+| Per-user velocity alerts | 125 |
 
-Honest caveats: these are slow because local Spark on Windows has high per-batch overhead
-(many small tasks, a local-FS shim, 4 shuffle partitions, and all three streams sharing one
-JVM). Only 6 bronze/silver and 3 gold micro-batches were sampled, so the p95s are rough.
-Silver held 46,722 of 50,000 events after removing about 2% malformed and about 3% duplicates.
-Raw output: `benchmarks/last_result.json`.
+Honest caveats:
+
+- Batches are slow because local Spark on Windows has high per-batch overhead and all three streams
+  share one JVM. Only 4-6 micro-batches per stream were sampled, so p95 is rough.
+- Compared with the first version (182 events/s, 46,722 silver rows) throughput is higher and Silver
+  no longer drops late events (47,502 rows; in the first run Silver equalled the distinct valid Bronze events exactly).
+- Recall is bounded by the generator: a "spike" is a 8-15x multiple of a 5-120 amount, so about a
+  third of spikes land below the 4-sigma threshold (~195) and cannot be separated from normal
+  traffic. Spikes also inflate the baseline std they are scored against, which costs some recall.
+- OPTIMIZE gains are modest at this size; they grow with file count.
 
 ## Known limits
 
-- Gold alerts are per `(1-minute window, category)`; per-user velocity is not implemented.
-- Alerts are upserted and never retracted if a window later stops qualifying.
-- The Gemini path has not been called with a real key and the Ollama path has not been called
-  against a real Ollama server (not installed here); both are tested with mocks only.
+- Alerts are upserted and never retracted if a later event changes a baseline.
+- The Gemini path has been called with a real key; the Ollama path has not been exercised against a
+  real Ollama server (not installed here). Both are unit-tested with mocks.
+- Single-node, local Spark; no schema registry, auth or Kafka replication.
+
+

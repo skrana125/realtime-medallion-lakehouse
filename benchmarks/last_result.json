@@ -1,32 +1,45 @@
 {
   "events_sent": 50000,
-  "producer_seconds": 9.7,
-  "end_to_end_seconds": 275.0,
-  "end_to_end_events_per_sec": 181.8,
-  "silver_rows": 46722,
+  "producer_seconds": 7.2,
+  "end_to_end_seconds": 228.6,
+  "end_to_end_events_per_sec": 218.7,
+  "silver_rows": 47502,
+  "anomaly_detection": {
+    "injected_spikes_in_silver": 958,
+    "amount_alerts": 612,
+    "true_positives": 612,
+    "precision": 1.0,
+    "recall_all_spikes": 0.6388,
+    "separable_spikes": 839,
+    "recall_separable_spikes": 0.7294,
+    "velocity_alerts": 125
+  },
   "microbatch_p95_ms": {
     "bronze": {
       "batches_sampled": 6,
-      "p95_ms": 41380
+      "p50_ms": 27536.5,
+      "p95_ms": 36453
     },
     "silver": {
       "batches_sampled": 6,
-      "p95_ms": 47639
+      "p50_ms": 20600.0,
+      "p95_ms": 21138
     },
     "gold": {
-      "batches_sampled": 3,
-      "p95_ms": 70421
+      "batches_sampled": 4,
+      "p50_ms": 41193.5,
+      "p95_ms": 49891
     }
   },
-  "silver_files_before_optimize": 24,
+  "silver_files_before_optimize": 6,
   "silver_files_after_optimize": 1,
   "query_median_ms_before_optimize": {
-    "filter_category_date": 828.6,
-    "group_by_category": 1075.3
+    "filter_category_date": 604.0,
+    "group_by_category": 745.2
   },
   "query_median_ms_after_optimize": {
-    "filter_category_date": 489.5,
-    "group_by_category": 795.2
+    "filter_category_date": 406.4,
+    "group_by_category": 519.0
   },
   "machine_note": "14 logical CPUs, Spark local[*], Windows, single-node Kafka"
 }

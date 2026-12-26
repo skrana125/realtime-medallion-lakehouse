@@ -1,4 +1,5 @@
 """LLM explanations for anomaly alerts: Gemini first, automatic fallback to local Ollama."""
+
 import json
 import os
 import urllib.error
@@ -60,6 +61,7 @@ def call_gemini(prompt: str, api_key: str | None = None, timeout: float = 20) ->
             errors.append(f"{model}: {str(exc)[:120]}")
     raise LLMUnavailable("all Gemini models failed - " + " | ".join(errors))
 
+
 def call_ollama(prompt: str, api_key: str | None = None, timeout: float = 60) -> str:
     """Use Ollama Cloud when an API key is given (OLLAMA_API_KEY), otherwise a local Ollama server."""
     api_key = api_key or os.environ.get("OLLAMA_API_KEY")
@@ -77,6 +79,7 @@ def call_ollama(prompt: str, api_key: str | None = None, timeout: float = 60) ->
         raise LLMUnavailable("Ollama returned empty text")
     return text
 
+
 def build_prompt(alert: dict) -> str:
     return (
         "You are a data-quality analyst for a real-time transactions pipeline. "
@@ -89,14 +92,18 @@ def explain_alert(alert: dict, api_key: str | None = None, ollama_key: str | Non
     """Return (explanation, provider). Provider is 'gemini', 'ollama' or 'none' (never raises)."""
     prompt = build_prompt(alert)
     errors = []
-    for name, fn in (("gemini", lambda: call_gemini(prompt, api_key)), ("ollama", lambda: call_ollama(prompt, ollama_key))):
+    for name, fn in (
+        ("gemini", lambda: call_gemini(prompt, api_key)),
+        ("ollama", lambda: call_ollama(prompt, ollama_key)),
+    ):
         try:
             return fn(), name
         except (LLMUnavailable, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             errors.append(f"{name}: {exc}")
     fallback = (
         f"Rule-based summary (no LLM available): {alert.get('alert_reason', 'anomaly')} in "
-        f"{alert.get('category', '?')} - max amount {alert.get('max_amount')} vs average "
-        f"{alert.get('avg_amount')}. LLM errors: {'; '.join(errors)}"
+        f"{alert.get('category', '?')} - user {alert.get('user_id', '?')} amount {alert.get('amount')} "
+        f"vs category baseline average {alert.get('baseline_avg')} (z={alert.get('z_score')}). "
+        f"LLM errors: {'; '.join(errors)}"
     )
     return fallback, "none"

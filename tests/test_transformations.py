@@ -1,10 +1,11 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     BinaryType,
+    DateType,
     DoubleType,
     IntegerType,
     LongType,
@@ -78,6 +79,8 @@ def test_bronze_routes_valid_and_quarantines_invalid(spark, tmp_path, monkeypatc
     )
 
     bronze_stream.route_bronze_batch(df, batch_id=0)
+    # Replaying the same micro-batch (e.g. after a crash before the checkpoint commit) must be a no-op
+    bronze_stream.route_bronze_batch(df, batch_id=0)
 
     valid_rows = spark.read.format("delta").load(valid_path).collect()
     bad_rows = spark.read.format("delta").load(quarantine_path).collect()
@@ -143,80 +146,91 @@ def test_silver_dedupes_and_merges_idempotently(spark, tmp_path, monkeypatch):
     assert rows_after_b2["e3"] == 75.0
 
 
-def test_gold_computes_metrics_and_flags_anomalies(spark, tmp_path, monkeypatch):
-    metrics_path = str(tmp_path / "gold" / "category_metrics")
-    alerts_path = str(tmp_path / "gold" / "anomaly_alerts")
-    monkeypatch.setattr(gold_stream, "GOLD_METRICS_PATH", metrics_path)
-    monkeypatch.setattr(gold_stream, "GOLD_ALERTS_PATH", alerts_path)
-    gold_stream.init_gold_tables(spark)
-
-    schema = StructType(
+def _silver_schema():
+    return StructType(
         [
-            StructField("w_start", TimestampType(), False),
-            StructField("w_end", TimestampType(), False),
+            StructField("event_id", StringType(), False),
+            StructField("user_id", StringType(), False),
+            StructField("event_ts", TimestampType(), False),
+            StructField("event_date", DateType(), False),
+            StructField("event_type", StringType(), False),
             StructField("category", StringType(), False),
-            StructField("event_count", LongType(), False),
-            StructField("total_amount", DoubleType(), False),
-            StructField("avg_amount", DoubleType(), False),
-            StructField("max_amount", DoubleType(), False),
-            StructField("stddev_amount", DoubleType(), True),
+            StructField("device_id", StringType(), True),
+            StructField("amount", DoubleType(), False),
+            StructField("ingest_ts", TimestampType(), False),
         ]
     )
 
-    ws = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)
-    we = datetime(2026, 12, 23, 10, 1, 0, tzinfo=timezone.utc)
 
-    raw_batch = spark.createDataFrame(
-        [
-            # z_score = (40 - 20) / 5 = 4.0 -> HIGH_Z_SCORE_SPIKE
-            (ws, we, "electronics", 10, 200.0, 20.0, 40.0, 5.0),
-            # z_score = (600 - 200) / 150 = 2.67, max >= 500 -> AMOUNT_THRESHOLD_BREACH
-            (ws, we, "travel", 8, 1600.0, 200.0, 600.0, 150.0),
-            # z_score = 1.5, max < 500 -> normal (no alert)
-            (ws, we, "grocery", 12, 300.0, 25.0, 40.0, 10.0),
-            # stddev is NULL, max >= 500 -> still triggers AMOUNT_THRESHOLD_BREACH
-            (ws, we, "gaming", 1, 600.0, 600.0, 600.0, None),
-        ],
-        schema=schema,
-    ).select(
-        F.struct(F.col("w_start").alias("start"), F.col("w_end").alias("end")).alias("window"),
-        "category",
-        "event_count",
-        "total_amount",
-        "avg_amount",
-        "max_amount",
-        "stddev_amount",
+def _event(i, ts, user, category, amount):
+    return (f"e{i}", user, ts, ts.date(), "purchase", category, "d1", amount, ts)
+
+
+def test_detect_anomalies_compares_against_earlier_events(spark):
+    t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)
+    # 40 normal grocery events (amount 20..30) from different users, then one spike
+    history = [_event(i, t0 + timedelta(seconds=i), f"u{i}", "grocery", 20.0 + (i % 11)) for i in range(40)]
+    spike = _event(100, t0 + timedelta(seconds=60), "spiker", "grocery", 400.0)
+    # same-sized event in a category with too little history -> no z-score alert
+    cold = _event(101, t0 + timedelta(seconds=61), "u_cold", "travel", 400.0)
+    ordinary = _event(102, t0 + timedelta(seconds=62), "u_ok", "grocery", 25.0)
+
+    context = spark.createDataFrame(history + [spike, cold, ordinary], schema=_silver_schema()).select(
+        "event_id", "user_id", "event_ts", "category", "amount"
     )
+    new_events = context.filter(F.col("event_id").isin("e100", "e101", "e102"))
 
-    gold_stream.upsert_gold_batch(raw_batch, batch_id=1)
+    alerts = {
+        (r["event_id"], r["alert_reason"]): r for r in gold_stream.detect_anomalies(context, new_events).collect()
+    }
 
-    metrics = {r["category"]: r for r in spark.read.format("delta").load(metrics_path).collect()}
-    alerts = {r["category"]: r for r in spark.read.format("delta").load(alerts_path).collect()}
+    assert ("e100", "HIGH_Z_SCORE_SPIKE") in alerts
+    assert alerts[("e100", "HIGH_Z_SCORE_SPIKE")]["z_score"] > 4
+    assert alerts[("e100", "HIGH_Z_SCORE_SPIKE")]["baseline_avg"] < 40  # baseline excludes the spike itself
+    assert ("e101", "HIGH_Z_SCORE_SPIKE") not in alerts
+    assert not any(eid == "e102" for eid, _ in alerts)
 
-    assert len(metrics) == 4
-    assert set(alerts.keys()) == {"electronics", "travel", "gaming"}
-    assert alerts["electronics"]["alert_reason"] == "HIGH_Z_SCORE_SPIKE"
-    assert alerts["electronics"]["z_score"] == 4.0
-    assert alerts["travel"]["alert_reason"] == "AMOUNT_THRESHOLD_BREACH"
-    assert alerts["travel"]["z_score"] == 2.67
-    assert alerts["gaming"]["alert_reason"] == "AMOUNT_THRESHOLD_BREACH"
-    assert alerts["gaming"]["z_score"] is None
 
-    # Re-run with updated grocery window -> should update in place, not duplicate
-    updated_grocery = spark.createDataFrame(
-        [(ws, we, "grocery", 20, 500.0, 25.0, 45.0, 10.0)],
-        schema=schema,
-    ).select(
-        F.struct(F.col("w_start").alias("start"), F.col("w_end").alias("end")).alias("window"),
-        "category",
-        "event_count",
-        "total_amount",
-        "avg_amount",
-        "max_amount",
-        "stddev_amount",
+def test_detect_anomalies_flags_user_velocity_once(spark):
+    t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)
+    rows = [_event(i, t0 + timedelta(seconds=30 * i), "big_spender", "fashion", 400.0) for i in range(6)]
+    context = spark.createDataFrame(rows, schema=_silver_schema()).select(
+        "event_id", "user_id", "event_ts", "category", "amount"
     )
-    gold_stream.upsert_gold_batch(updated_grocery, batch_id=2)
+    alerts = gold_stream.detect_anomalies(context, context, velocity_threshold=1000.0, amount_abs=10_000.0).collect()
+    velocity = [r for r in alerts if r["alert_reason"] == "USER_SPEND_VELOCITY"]
+    assert len(velocity) == 1  # fires only at the event that crosses the threshold
+    assert velocity[0]["event_id"] == "e2"  # 400 + 400 + 400 = 1200 >= 1000
+    assert velocity[0]["user_spend_window"] == 1200.0
 
-    metrics_after = {r["category"]: r for r in spark.read.format("delta").load(metrics_path).collect()}
-    assert len(metrics_after) == 4
-    assert metrics_after["grocery"]["event_count"] == 20
+
+def test_gold_batch_is_idempotent_and_refreshes_late_windows(spark, tmp_path, monkeypatch):
+    silver_path = str(tmp_path / "silver")
+    metrics_path = str(tmp_path / "gold" / "metrics")
+    alerts_path = str(tmp_path / "gold" / "alerts")
+    monkeypatch.setattr(silver_stream, "SILVER_EVENTS_PATH", silver_path)
+    monkeypatch.setattr(gold_stream, "SILVER_EVENTS_PATH", silver_path)
+    monkeypatch.setattr(gold_stream, "GOLD_METRICS_PATH", metrics_path)
+    monkeypatch.setattr(gold_stream, "GOLD_ALERTS_PATH", alerts_path)
+    silver_stream.init_silver_table(spark)
+    gold_stream.init_gold_tables(spark)
+
+    t0 = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)
+    first = [_event(1, t0, "u1", "gaming", 700.0), _event(2, t0 + timedelta(seconds=5), "u2", "gaming", 30.0)]
+    spark.createDataFrame(first, schema=_silver_schema()).write.format("delta").mode("append").save(silver_path)
+    batch = spark.read.format("delta").load(silver_path)
+
+    gold_stream.upsert_gold_batch(batch, batch_id=1)
+    gold_stream.upsert_gold_batch(batch, batch_id=1)  # replay
+
+    metrics = spark.read.format("delta").load(metrics_path).collect()
+    assert len(metrics) == 1 and metrics[0]["event_count"] == 2
+    alerts = spark.read.format("delta").load(alerts_path).collect()
+    assert [(a["event_id"], a["alert_reason"]) for a in alerts] == [("e1", "AMOUNT_THRESHOLD_BREACH")]
+
+    # A late event for the same minute refreshes that window in place
+    late = [_event(3, t0 + timedelta(seconds=10), "u3", "gaming", 20.0)]
+    spark.createDataFrame(late, schema=_silver_schema()).write.format("delta").mode("append").save(silver_path)
+    gold_stream.upsert_gold_batch(spark.read.format("delta").load(silver_path).filter("event_id = 'e3'"), batch_id=2)
+    metrics = spark.read.format("delta").load(metrics_path).collect()
+    assert len(metrics) == 1 and metrics[0]["event_count"] == 3

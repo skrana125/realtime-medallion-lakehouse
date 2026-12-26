@@ -16,3 +16,4 @@ bench.out
 bench.err
 ui.out
 ui.err
+.ruff_cache/

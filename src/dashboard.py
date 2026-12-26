@@ -1,11 +1,10 @@
 """Streamlit UI to run and inspect the medallion pipeline. Start with: streamlit run src/dashboard.py"""
+
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
-import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -115,9 +114,20 @@ with tab_send:
         submitted = st.form_submit_button("Send events", type="primary")
     if submitted:
         cmd = [
-            PY, str(SRC / "producer.py"), "--events", str(events), "--rate", str(rate),
-            "--malformed", str(malformed), "--duplicate", str(duplicate),
-            "--late", str(late), "--spike", str(spike),
+            PY,
+            str(SRC / "producer.py"),
+            "--events",
+            str(events),
+            "--rate",
+            str(rate),
+            "--malformed",
+            str(malformed),
+            "--duplicate",
+            str(duplicate),
+            "--late",
+            str(late),
+            "--spike",
+            str(spike),
         ]
         with st.spinner("Sending ..."):
             res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR))
@@ -155,13 +165,19 @@ with tab_alerts:
     if alerts is None or alerts.isEmpty():
         st.info("No alerts yet. Start the pipeline and send data with a few spikes.")
     else:
-        pdf = alerts.orderBy("window_start", ascending=False).limit(100).toPandas()
+        pdf = alerts.orderBy("event_ts", ascending=False).limit(100).toPandas()
         st.dataframe(pdf, use_container_width=True)
-        idx = st.selectbox("Alert to explain", pdf.index, format_func=lambda i: f"{pdf.loc[i, 'window_start']} | {pdf.loc[i, 'category']} | {pdf.loc[i, 'alert_reason']}")
+        idx = st.selectbox(
+            "Alert to explain",
+            pdf.index,
+            format_func=lambda i: f"{pdf.loc[i, 'event_ts']} | {pdf.loc[i, 'user_id']} | {pdf.loc[i, 'alert_reason']}",
+        )
         if st.button("Explain with LLM (Gemini, fallback Ollama)"):
             alert = json.loads(pdf.loc[idx].to_json(date_format="iso"))
             with st.spinner("Asking LLM ..."):
-                text, provider = llm.explain_alert(alert, st.session_state.get("gemini_key"), st.session_state.get("ollama_key"))
+                text, provider = llm.explain_alert(
+                    alert, st.session_state.get("gemini_key"), st.session_state.get("ollama_key")
+                )
             st.caption(f"Answered by: **{provider}**")
             st.write(text)
 
@@ -171,10 +187,12 @@ with tab_quality:
         with st.spinner("Running checks ..."):
             res = subprocess.run(
                 [PY, str(SRC / "quality_checks.py"), "--report-path", str(report)],
-                capture_output=True, text=True, cwd=str(config.BASE_DIR),
+                capture_output=True,
+                text=True,
+                cwd=str(config.BASE_DIR),
             )
         st.success("All checks passed") if res.returncode == 0 else st.error("Some checks failed")
-        st.code("\n".join(l for l in res.stdout.splitlines() if "BlockManager" not in l)[-3000:])
+        st.code("\n".join(line for line in res.stdout.splitlines() if "BlockManager" not in line)[-3000:])
 
 with tab_logs:
     for name in STREAMS:

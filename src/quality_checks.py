@@ -10,17 +10,19 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from config import (
+    ALERT_AMOUNT_ABS,
     BRONZE_EVENTS_PATH,
     BRONZE_QUARANTINE_PATH,
     GOLD_ALERTS_PATH,
     GOLD_METRICS_PATH,
     SILVER_EVENTS_PATH,
+    USER_VELOCITY_THRESHOLD,
     build_spark_session,
 )
 
 VALID_EVENT_TYPES = ("view", "add_to_cart", "purchase", "refund")
 VALID_CATEGORIES = ("electronics", "fashion", "grocery", "travel", "gaming")
-VALID_ALERT_REASONS = ("HIGH_Z_SCORE_SPIKE", "AMOUNT_THRESHOLD_BREACH")
+VALID_ALERT_REASONS = ("HIGH_Z_SCORE_SPIKE", "AMOUNT_THRESHOLD_BREACH", "USER_SPEND_VELOCITY")
 
 BRONZE_REQUIRED_COLS = {
     "event_id",
@@ -56,14 +58,14 @@ GOLD_METRICS_REQUIRED_COLS = {
     "updated_at",
 }
 GOLD_ALERTS_REQUIRED_COLS = {
+    "event_id",
+    "event_ts",
     "event_date",
-    "window_start",
-    "window_end",
+    "user_id",
     "category",
-    "event_count",
-    "avg_amount",
-    "max_amount",
+    "amount",
     "z_score",
+    "user_spend_window",
     "alert_reason",
     "updated_at",
 }
@@ -251,8 +253,7 @@ def run_checks(
                 )
 
                 dup_windows = (
-                    gm_count
-                    - gold_metrics_df.select("window_start", "window_end", "category").distinct().count()
+                    gm_count - gold_metrics_df.select("window_start", "window_end", "category").distinct().count()
                 )
                 results.append(
                     CheckResult(
@@ -276,9 +277,7 @@ def run_checks(
                     )
                 )
 
-                gold_event_sum = int(
-                    gold_metrics_df.agg(F.coalesce(F.sum("event_count"), F.lit(0))).collect()[0][0]
-                )
+                gold_event_sum = int(gold_metrics_df.agg(F.coalesce(F.sum("event_count"), F.lit(0))).collect()[0][0])
                 if max_staleness_minutes is not None:
                     _check_freshness(results, "gold_metrics", gold_metrics_df, "updated_at", max_staleness_minutes)
 
@@ -288,19 +287,19 @@ def run_checks(
         else:
             ga_count = gold_alerts_df.count()
             if _check_schema(results, "gold_alerts", gold_alerts_df, GOLD_ALERTS_REQUIRED_COLS):
-                dup_alerts = (
-                    ga_count
-                    - gold_alerts_df.select("window_start", "window_end", "category").distinct().count()
-                )
+                dup_alerts = ga_count - gold_alerts_df.select("event_id", "alert_reason").distinct().count()
                 results.append(
-                    CheckResult(
-                        "gold_alerts", "unique_alert_key", dup_alerts == 0, f"{dup_alerts:,} dupes", "0 dupes"
-                    )
+                    CheckResult("gold_alerts", "unique_alert_key", dup_alerts == 0, f"{dup_alerts:,} dupes", "0 dupes")
                 )
 
                 bad_alerts = gold_alerts_df.filter(
-                    ~((F.col("z_score") >= 3.0) | (F.col("max_amount") >= 500.0))
-                    | ~F.col("alert_reason").isin(*VALID_ALERT_REASONS)
+                    ~F.col("alert_reason").isin(*VALID_ALERT_REASONS)
+                    | ((F.col("alert_reason") == "HIGH_Z_SCORE_SPIKE") & ~(F.col("z_score") > 0))
+                    | ((F.col("alert_reason") == "AMOUNT_THRESHOLD_BREACH") & ~(F.col("amount") >= ALERT_AMOUNT_ABS))
+                    | (
+                        (F.col("alert_reason") == "USER_SPEND_VELOCITY")
+                        & ~(F.col("user_spend_window") >= USER_VELOCITY_THRESHOLD)
+                    )
                 ).count()
                 results.append(
                     CheckResult(
@@ -322,7 +321,9 @@ def run_checks(
                     layer="reconciliation",
                     check_name="bronze_to_silver_counts",
                     passed=ok,
-                    observed=f"silver={silver_count:,} / bronze_distinct={bronze_distinct_ids:,} (drop={drop_pct:.2f}%)",
+                    observed=(
+                        f"silver={silver_count:,} / bronze_distinct={bronze_distinct_ids:,} (drop={drop_pct:.2f}%)"
+                    ),
                     expected=f"silver <= bronze_distinct and drop <= {max_watermark_drop_pct:.2f}%",
                 )
             )
