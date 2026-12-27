@@ -1,4 +1,4 @@
-﻿PY ?= .venv/Scripts/python
+PY ?= .venv/Scripts/python
 ifeq ($(OS),)
 PY = .venv/bin/python
 endif
