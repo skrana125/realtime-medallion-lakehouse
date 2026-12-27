@@ -253,6 +253,11 @@ with tab_alerts:
     alerts = read_table(config.GOLD_ALERTS_PATH)
     if alerts is None or alerts.isEmpty():
         st.info("No alerts yet. Start the pipeline and send data with a few spikes.")
+    elif "event_ts" not in alerts.columns:
+        st.warning(
+            "This alerts table uses an older schema. Point LAKEHOUSE_DATA_DIR at a fresh folder "
+            "(or delete the old gold tables and the gold checkpoint) and restart the streams."
+        )
     else:
         pdf = alerts.orderBy("event_ts", ascending=False).limit(100).toPandas()
         st.dataframe(pdf, use_container_width=True)
