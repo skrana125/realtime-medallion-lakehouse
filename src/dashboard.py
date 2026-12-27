@@ -5,11 +5,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config  # noqa: E402
+import ingest  # noqa: E402
 import llm  # noqa: E402
 
 PY = sys.executable
@@ -103,36 +105,123 @@ tab_send, tab_data, tab_alerts, tab_quality, tab_logs = st.tabs(
 )
 
 with tab_send:
-    with st.form("producer"):
-        events = st.number_input("Events", 10, 100000, 500, step=100)
-        rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
-        a, b, c, d = st.columns(4)
-        malformed = a.slider("Malformed", 0.0, 0.5, 0.02, 0.01)
-        duplicate = b.slider("Duplicate", 0.0, 0.5, 0.03, 0.01)
-        late = c.slider("Late", 0.0, 0.5, 0.03, 0.01)
-        spike = d.slider("Spike", 0.0, 0.5, 0.05, 0.01)
-        submitted = st.form_submit_button("Send events", type="primary")
-    if submitted:
-        cmd = [
-            PY,
-            str(SRC / "producer.py"),
-            "--events",
-            str(events),
-            "--rate",
-            str(rate),
-            "--malformed",
-            str(malformed),
-            "--duplicate",
-            str(duplicate),
-            "--late",
-            str(late),
-            "--spike",
-            str(spike),
-        ]
-        with st.spinner("Sending ..."):
-            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR))
-        st.code((res.stdout + res.stderr).strip()[-1500:] or "(no output)")
+    source = st.radio(
+        "Data source",
+        ["Synthetic generator", "Upload my own data"],
+        horizontal=True,
+        help="Both modes publish the same JSON to the same Kafka topic, so the pipeline treats them identically.",
+    )
 
+    if source == "Synthetic generator":
+        with st.form("producer"):
+            events = st.number_input("Events", 10, 100000, 500, step=100)
+            rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
+            a, b, c, d = st.columns(4)
+            malformed = a.slider("Malformed", 0.0, 0.5, 0.02, 0.01)
+            duplicate = b.slider("Duplicate", 0.0, 0.5, 0.03, 0.01)
+            late = c.slider("Late", 0.0, 0.5, 0.03, 0.01)
+            spike = d.slider("Spike", 0.0, 0.5, 0.05, 0.01)
+            submitted = st.form_submit_button("Send events", type="primary")
+        if submitted:
+            cmd = [
+                PY,
+                str(SRC / "producer.py"),
+                "--events",
+                str(events),
+                "--rate",
+                str(rate),
+                "--malformed",
+                str(malformed),
+                "--duplicate",
+                str(duplicate),
+                "--late",
+                str(late),
+                "--spike",
+                str(spike),
+            ]
+            with st.spinner("Sending ..."):
+                res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR))
+            st.code((res.stdout + res.stderr).strip()[-1500:] or "(no output)")
+    else:
+        st.write(
+            "Upload a **CSV, JSON or JSONL** file of transactions. Only `user_id` and `amount` are required; "
+            "everything else is filled in when missing (see the mapping below)."
+        )
+        st.download_button("Download a sample CSV", ingest.SAMPLE_CSV, "sample_transactions.csv", "text/csv")
+        uploaded = st.file_uploader("Your data file", type=["csv", "json", "jsonl", "ndjson"])
+        if uploaded is not None:
+            try:
+                df = ingest.read_table(uploaded.name, uploaded.getvalue())
+            except (ValueError, json.JSONDecodeError) as exc:
+                st.error(f"Could not read the file: {exc}")
+                df = None
+            if df is not None:
+                st.caption(f"{len(df):,} rows, {len(df.columns)} columns")
+                st.dataframe(df.head(20), use_container_width=True)
+
+                suggested = ingest.suggest_mapping(list(df.columns))
+                none_option = "(not in my file)"
+                options = [none_option, *df.columns]
+                st.subheader("Map your columns")
+                grid = st.columns(4)
+                mapping = {}
+                for i, fld in enumerate(ingest.ALL_FIELDS):
+                    required = fld in ingest.REQUIRED_FIELDS
+                    default = suggested[fld] or none_option
+                    choice = grid[i % 4].selectbox(
+                        f"{fld}{' *' if required else ''}",
+                        options,
+                        index=options.index(default),
+                        key=f"map_{fld}_{uploaded.name}",
+                    )
+                    mapping[fld] = None if choice == none_option else choice
+
+                try:
+                    events_to_send, report = ingest.build_events(df, mapping)
+                except ValueError as exc:
+                    st.warning(str(exc))
+                else:
+                    for w in report.warnings:
+                        st.info(w)
+                    if report.generated_ids:
+                        st.info(
+                            "No event_id column: a stable id is derived from each row, so uploading the "
+                            "same file twice will not create duplicates."
+                        )
+                    if report.likely_quarantined:
+                        st.warning(
+                            f"{report.likely_quarantined:,} row(s) have a missing user, an unreadable amount "
+                            "or an unreadable timestamp. They are still sent and will land in the "
+                            "quarantine table instead of being dropped silently."
+                        )
+                    st.dataframe(pd.DataFrame(events_to_send[:10]), use_container_width=True)
+                    st.caption("Preview of the events that will be sent (first 10).")
+                    if st.button(f"Send {len(events_to_send):,} events to Kafka", type="primary"):
+                        bar = st.progress(0.0)
+                        try:
+                            sent = ingest.send_events(events_to_send, progress=lambda n, total: bar.progress(n / total))
+                            st.success(
+                                f"Sent {sent:,} events to topic `{config.KAFKA_TOPIC}`. Start the pipeline "
+                                "(sidebar) and check the Layer counts tab."
+                            )
+                        except Exception as exc:  # Kafka down, etc.
+                            st.error(f"Could not publish to Kafka at {config.KAFKA_BOOTSTRAP_SERVERS}: {exc}")
+
+        with st.expander("Or paste a single event"):
+            with st.form("single_event"):
+                user = st.text_input("user_id", "user_42")
+                amt = st.number_input("amount", 0.0, 1_000_000.0, 950.0)
+                cat = st.text_input("category", "gaming")
+                etype = st.text_input("event_type", "purchase")
+                go = st.form_submit_button("Send one event")
+            if go:
+                one = pd.DataFrame([{"user_id": user, "amount": str(amt), "category": cat, "event_type": etype}])
+                evts, _ = ingest.build_events(one, ingest.suggest_mapping(list(one.columns)))
+                try:
+                    ingest.send_events(evts)
+                    st.success(f"Sent: {json.dumps(evts[0])}")
+                except Exception as exc:
+                    st.error(f"Could not publish to Kafka: {exc}")
 with tab_data:
     if st.button("Refresh counts"):
         pass

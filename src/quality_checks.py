@@ -20,8 +20,6 @@ from config import (
     build_spark_session,
 )
 
-VALID_EVENT_TYPES = ("view", "add_to_cart", "purchase", "refund")
-VALID_CATEGORIES = ("electronics", "fashion", "grocery", "travel", "gaming")
 VALID_ALERT_REASONS = ("HIGH_Z_SCORE_SPIKE", "AMOUNT_THRESHOLD_BREACH", "USER_SPEND_VELOCITY")
 
 BRONZE_REQUIRED_COLS = {
@@ -221,9 +219,7 @@ def run_checks(
                     CheckResult("silver", "positive_amount", bad_amounts == 0, f"{bad_amounts:,} rows <= 0", "0 rows")
                 )
 
-                bad_domains = silver_df.filter(
-                    ~F.col("event_type").isin(*VALID_EVENT_TYPES) | ~F.col("category").isin(*VALID_CATEGORIES)
-                ).count()
+                bad_domains = silver_df.filter((F.trim("event_type") == "") | (F.trim("category") == "")).count()
                 results.append(
                     CheckResult(
                         layer="silver",

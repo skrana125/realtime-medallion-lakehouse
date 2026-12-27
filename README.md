@@ -63,8 +63,24 @@ flowchart LR
 streamlit run src\dashboard.py --server.address 127.0.0.1
 ```
 
-Start/stop the streams, send test events (choose malformed/duplicate/late/spike rates),
-see layer counts, alerts, run quality checks, and explain an alert with the LLM.
+Start/stop the streams, send data, see layer counts, alerts, run quality checks, and explain an alert with the LLM.
+
+### Real data or synthetic data
+
+The pipeline only sees JSON on the Kafka topic, so both sources are handled identically:
+
+- **Synthetic** (default): `src/producer.py`, or the UI's "Synthetic generator" mode, injects
+  malformed/duplicate/late/spike events.
+- **Your own data**: in the UI choose "Upload my own data" and upload a CSV, JSON or JSONL file.
+  Columns are auto-matched (`customer`->`user_id`, `price`->`amount`, `timestamp`->`event_ts`, ...)
+  and you can correct the mapping before sending. Only `user_id` and `amount` are required; a missing
+  `event_id` is derived from a hash of the row (re-uploading a file creates no duplicates), a missing
+  timestamp becomes the upload time, and missing `event_type`/`category` get defaults. Rows with an
+  unreadable amount/timestamp or no user are still sent and end up in the quarantine table.
+  From the command line: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
+  The UI can also send a single hand-typed event.
+- Alert precision/recall (`evaluate_alerts.py`) needs the synthetic ground truth and is not available
+  for real data. Quality checks do not restrict `category` or `event_type` to fixed values.
 
 ### LLM (Gemini -> Ollama)
 
@@ -122,7 +138,7 @@ duplicates` and `silver = bronze_distinct = 28,596`.
 pytest
 ```
 
-Covers bronze routing/quarantine and replay idempotency, silver idempotent MERGE, the anomaly
+Covers file ingestion/column mapping, bronze routing/quarantine and replay idempotency, silver idempotent MERGE, the anomaly
 detector (baseline excludes the event itself, per-user velocity fires once), idempotent gold batches
 with late-event refresh, and the LLM fallback chain (mocked). CI runs ruff, pytest and
 `docker compose config` on every push. Each Spark test takes a while on Windows.
@@ -165,5 +181,6 @@ Honest caveats:
 - The Gemini path has been called with a real key; the Ollama path has not been exercised against a
   real Ollama server (not installed here). Both are unit-tested with mocks.
 - Single-node, local Spark; no schema registry, auth or Kafka replication.
+
 
 

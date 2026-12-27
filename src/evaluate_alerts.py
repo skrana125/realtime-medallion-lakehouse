@@ -23,6 +23,8 @@ SEPARABLE_AMOUNT = 200.0
 
 
 def evaluate(spark, truth_path: Path) -> dict:
+    if not truth_path.exists():
+        return {"error": f"No ground truth at {truth_path}: only synthetic producer runs record injected spikes."}
     truth = spark.read.json(str(truth_path)).select("event_id", F.col("amount").alias("truth_amount"))
     silver_ids = spark.read.format("delta").load(SILVER_EVENTS_PATH).select("event_id")
     # Only spikes that reached Silver can be detected (the rest were quarantined/dropped as malformed)
