@@ -17,3 +17,6 @@ bench.err
 ui.out
 ui.err
 .ruff_cache/
+kafka*.out
+kafka*.err
+e2e_*
