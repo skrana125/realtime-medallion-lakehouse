@@ -1,6 +1,7 @@
 """Streamlit UI to run and inspect the medallion pipeline. Start with: streamlit run src/dashboard.py"""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,8 @@ SRC = Path(__file__).resolve().parent
 LOG_DIR = config.DATA_DIR / "logs"
 PID_DIR = config.DATA_DIR / "pids"
 STREAMS = {"bronze": "bronze_stream.py", "silver": "silver_stream.py", "gold": "gold_stream.py"}
+LIVE_SCRIPT = "live_wikimedia_producer.py"
+PROFILES = list(config.ALERT_PROFILES)
 
 st.set_page_config(page_title="Medallion Lakehouse", layout="wide")
 
@@ -37,12 +40,22 @@ def is_running(name: str) -> bool:
     return f.exists() and _alive(int(f.read_text().strip()))
 
 
-def start_stream(name: str) -> None:
+def child_env() -> dict:
+    """Environment for child processes: carries the alert profile chosen in the sidebar."""
+    return {**os.environ, "ALERT_PROFILE": st.session_state.get("alert_profile", config.ALERT_PROFILE)}
+
+
+def start_stream(name: str, extra_args: list[str] | None = None) -> None:
+    script = LIVE_SCRIPT if name == "live" else STREAMS[name]
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     PID_DIR.mkdir(parents=True, exist_ok=True)
     log = open(LOG_DIR / f"{name}.log", "ab")
     proc = subprocess.Popen(
-        [PY, str(SRC / STREAMS[name])], stdout=log, stderr=subprocess.STDOUT, cwd=str(config.BASE_DIR)
+        [PY, str(SRC / script), *(extra_args or [])],
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        cwd=str(config.BASE_DIR),
+        env=child_env(),
     )
     _pid_file(name).write_text(str(proc.pid))
 
@@ -94,6 +107,16 @@ with st.sidebar:
             stop_stream(name)
         st.rerun()
 
+    st.header("Alert profile")
+    st.selectbox(
+        "Thresholds tuned for",
+        PROFILES,
+        index=PROFILES.index(config.ALERT_PROFILE),
+        key="alert_profile",
+        help="synthetic: amounts 5-120. wikimedia: live Wikipedia byte changes (much larger). "
+        "Restart the streams after changing it.",
+    )
+
     st.header("Gemini key (optional)")
     st.caption("Used only in this session. Without it the app falls back to Ollama.")
     st.session_state["gemini_key"] = st.text_input("GEMINI_API_KEY", type="password") or None
@@ -107,12 +130,34 @@ tab_send, tab_data, tab_alerts, tab_quality, tab_logs = st.tabs(
 with tab_send:
     source = st.radio(
         "Data source",
-        ["Synthetic generator", "Upload my own data"],
+        ["Synthetic generator", "Upload my own data", "Live Wikipedia feed (public, no key)"],
         horizontal=True,
         help="Both modes publish the same JSON to the same Kafka topic, so the pipeline treats them identically.",
     )
 
-    if source == "Synthetic generator":
+    if source.startswith("Live"):
+        st.write(
+            "Streams **real, live Wikipedia/Wikimedia edits** (public, no API key) into the pipeline. "
+            "Mapping: `amount` = absolute page-size change in bytes, `category` = wiki (enwiki, dewiki, ...), "
+            "`user_id` = editor, `device_id` = bot or human. Mass deletions and bulk imports show up as anomalies."
+        )
+        if st.session_state["alert_profile"] != "wikimedia":
+            st.warning(
+                "Alert profile is `" + st.session_state["alert_profile"] + "`. Choose `wikimedia` in the sidebar "
+                "and restart the streams; the synthetic thresholds (500) would flag a third of all edits."
+            )
+        wiki = st.text_input("Only this wiki (optional, e.g. enwiki)", "")
+        live_on = is_running("live")
+        st.write(f"**Live feed:** {'running' if live_on else 'stopped'}")
+        b1, b2 = st.columns(2)
+        if b1.button("Start live feed", type="primary", disabled=live_on):
+            start_stream("live", ["--wiki", wiki] if wiki.strip() else None)
+            st.rerun()
+        if b2.button("Stop live feed", disabled=not live_on):
+            stop_stream("live")
+            st.rerun()
+        st.caption("Make sure the three streams are started (sidebar) and Kafka is up. Logs are in the Logs tab.")
+    elif source == "Synthetic generator":
         with st.form("producer"):
             events = st.number_input("Events", 10, 100000, 500, step=100)
             rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
@@ -281,6 +326,7 @@ with tab_quality:
         with st.spinner("Running checks ..."):
             res = subprocess.run(
                 [PY, str(SRC / "quality_checks.py"), "--report-path", str(report)],
+                env=child_env(),
                 capture_output=True,
                 text=True,
                 cwd=str(config.BASE_DIR),
@@ -289,6 +335,6 @@ with tab_quality:
         st.code("\n".join(line for line in res.stdout.splitlines() if "BlockManager" not in line)[-3000:])
 
 with tab_logs:
-    for name in STREAMS:
+    for name in [*STREAMS, "live"]:
         st.subheader(name)
         st.code(tail(name))

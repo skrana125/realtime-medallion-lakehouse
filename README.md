@@ -79,6 +79,16 @@ The pipeline only sees JSON on the Kafka topic, so both sources are handled iden
   unreadable amount/timestamp or no user are still sent and end up in the quarantine table.
   From the command line: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
   The UI can also send a single hand-typed event.
+- **Live public data (no key)**: `python src\live_wikimedia_producer.py` streams real Wikipedia edits
+  from the Wikimedia EventStreams SSE feed into the same topic; in the UI choose "Live Wikipedia feed".
+  Each edit/new-page change becomes an event: `amount` = absolute page-size change in bytes,
+  `category` = wiki (enwiki, dewiki, ...), `user_id` = editor, `device_id` = bot/human,
+  `event_id` = `<wiki>:<recentchange id>`. Canary, log, categorize and zero-byte events are skipped
+  and counted. It reconnects with backoff and resumes via `Last-Event-ID`; replays are harmless
+  because Silver dedups on `event_id`. Options: `--wiki enwiki`, `--since <ISO time>`, `--limit N`.
+  Byte changes are far larger than the synthetic 5-120 amounts, so run the streams with
+  `ALERT_PROFILE=wikimedia` (a sidebar selector in the UI; restart the streams after changing it).
+  Measured on the live feed: median change ~300 bytes, p99 ~8,000, heavy tailed.
 - Alert precision/recall (`evaluate_alerts.py`) needs the synthetic ground truth and is not available
   for real data. Quality checks do not restrict `category` or `event_type` to fixed values.
 
@@ -138,7 +148,7 @@ duplicates` and `silver = bronze_distinct = 28,596`.
 pytest
 ```
 
-Covers file ingestion/column mapping, bronze routing/quarantine and replay idempotency, silver idempotent MERGE, the anomaly
+Covers file ingestion/column mapping, the live Wikimedia mapper and SSE parser, bronze routing/quarantine and replay idempotency, silver idempotent MERGE, the anomaly
 detector (baseline excludes the event itself, per-user velocity fires once), idempotent gold batches
 with late-event refresh, and the LLM fallback chain (mocked). CI runs ruff, pytest and
 `docker compose config` on every push. Each Spark test takes a while on Windows.
@@ -181,6 +191,7 @@ Honest caveats:
 - The Gemini path has been called with a real key; the Ollama path has not been exercised against a
   real Ollama server (not installed here). Both are unit-tested with mocks.
 - Single-node, local Spark; no schema registry, auth or Kafka replication.
+
 
 
 

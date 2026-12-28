@@ -33,14 +33,24 @@ WATERMARK_DELAY = os.environ.get("WATERMARK_DELAY", "10 minutes")
 TRIGGER_INTERVAL = os.environ.get("TRIGGER_INTERVAL", "5 seconds")
 MAX_OFFSETS_PER_TRIGGER = int(os.environ.get("MAX_OFFSETS_PER_TRIGGER", "10000"))
 
-# Anomaly detection tuning (gold layer)
+# Anomaly detection tuning (gold layer). A profile sets defaults for a data source; any individual
+# ALERT_* / USER_VELOCITY_* environment variable still overrides it.
+#   synthetic : amounts of 5-120 currency units (the built-in producer / typical transactions)
+#   wikimedia : absolute byte change of live Wikipedia edits (median ~300, p99 ~8,000, heavy tailed)
+ALERT_PROFILES = {
+    "synthetic": {"amount_abs": 500, "velocity_threshold": 3000},
+    "wikimedia": {"amount_abs": 20000, "velocity_threshold": 250000},
+}
+ALERT_PROFILE = os.environ.get("ALERT_PROFILE", "synthetic")
+if ALERT_PROFILE not in ALERT_PROFILES:
+    raise ValueError(f"ALERT_PROFILE must be one of {sorted(ALERT_PROFILES)}, got {ALERT_PROFILE!r}")
+_profile = ALERT_PROFILES[ALERT_PROFILE]
 ALERT_ZSCORE = float(os.environ.get("ALERT_ZSCORE", "4.0"))
 ALERT_MIN_BASELINE_EVENTS = int(os.environ.get("ALERT_MIN_BASELINE_EVENTS", "30"))
-ALERT_AMOUNT_ABS = float(os.environ.get("ALERT_AMOUNT_ABS", "500"))
+ALERT_AMOUNT_ABS = float(os.environ.get("ALERT_AMOUNT_ABS", _profile["amount_abs"]))
 ALERT_BASELINE_MINUTES = int(os.environ.get("ALERT_BASELINE_MINUTES", "30"))
 USER_VELOCITY_WINDOW_SECONDS = int(os.environ.get("USER_VELOCITY_WINDOW_SECONDS", "300"))
-USER_VELOCITY_THRESHOLD = float(os.environ.get("USER_VELOCITY_THRESHOLD", "3000"))
-
+USER_VELOCITY_THRESHOLD = float(os.environ.get("USER_VELOCITY_THRESHOLD", _profile["velocity_threshold"]))
 # Matching Maven coordinates for PySpark 4.3.0 + Scala 2.13 + Delta 4.5.0
 SPARK_PACKAGES = "io.delta:delta-spark_4.3_2.13:4.5.0,org.apache.spark:spark-sql-kafka-0-10_2.13:4.3.0"
 
