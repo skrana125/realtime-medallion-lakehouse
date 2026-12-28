@@ -51,6 +51,62 @@ ALERT_AMOUNT_ABS = float(os.environ.get("ALERT_AMOUNT_ABS", _profile["amount_abs
 ALERT_BASELINE_MINUTES = int(os.environ.get("ALERT_BASELINE_MINUTES", "30"))
 USER_VELOCITY_WINDOW_SECONDS = int(os.environ.get("USER_VELOCITY_WINDOW_SECONDS", "300"))
 USER_VELOCITY_THRESHOLD = float(os.environ.get("USER_VELOCITY_THRESHOLD", _profile["velocity_threshold"]))
+
+
+def profile_thresholds(profile: str) -> dict[str, float]:
+    """Alert thresholds for a profile; explicit ALERT_AMOUNT_ABS / USER_VELOCITY_THRESHOLD env vars still win."""
+    base = ALERT_PROFILES[profile]
+    return {
+        "amount_abs": float(os.environ.get("ALERT_AMOUNT_ABS", base["amount_abs"])),
+        "velocity_threshold": float(os.environ.get("USER_VELOCITY_THRESHOLD", base["velocity_threshold"])),
+    }
+
+
+# The three data modes. Each one is a fully isolated pipeline (own Kafka topic, data folder, checkpoints and
+# logs under DATA_DIR/modes/<mode>), so synthetic, uploaded and live data can never mix or contaminate each
+# other's validation.
+TOPIC_PREFIX = os.environ.get("LAKEHOUSE_TOPIC_PREFIX", "lakehouse")
+
+MODES = {
+    "synthetic": {
+        "label": "Synthetic data generator",
+        "topic": f"{TOPIC_PREFIX}.synthetic",
+        "profile": "synthetic",
+        "blurb": "Generated transactions with deliberately injected faults (malformed, duplicate, late, spikes). "
+        "Validated against the recorded ground truth: quality checks plus alert precision/recall.",
+    },
+    "upload": {
+        "label": "Upload my own file",
+        "topic": f"{TOPIC_PREFIX}.upload",
+        "profile": "synthetic",
+        "blurb": "Your CSV / JSON / JSONL file. Validated before anything is sent (columns, types, "
+        "timestamps, amounts) and reconciled against the pipeline afterwards.",
+    },
+    "live": {
+        "label": "Real-time public feed",
+        "topic": f"{TOPIC_PREFIX}.live",
+        "profile": "wikimedia",
+        "blurb": "Live Wikipedia edits from the public Wikimedia EventStreams (no key). Only real events "
+        "from the feed can reach this pipeline, and its checks verify exactly that.",
+    },
+}
+
+
+def mode_dir(mode: str) -> Path:
+    return DATA_DIR / "modes" / mode
+
+
+def table_paths(data_dir: Path) -> dict[str, str]:
+    """Delta table locations for a data directory (same layout the streams use)."""
+    return {
+        "bronze": str(data_dir / "bronze" / "events"),
+        "quarantine": str(data_dir / "bronze" / "quarantine"),
+        "silver": str(data_dir / "silver" / "events"),
+        "metrics": str(data_dir / "gold" / "category_metrics"),
+        "alerts": str(data_dir / "gold" / "alerts"),
+    }
+
+
 # Matching Maven coordinates for PySpark 4.3.0 + Scala 2.13 + Delta 4.5.0
 SPARK_PACKAGES = "io.delta:delta-spark_4.3_2.13:4.5.0,org.apache.spark:spark-sql-kafka-0-10_2.13:4.3.0"
 
@@ -213,3 +269,19 @@ def run_until_stopped(spark: SparkSession, query) -> None:
     if query.isActive:
         query.stop()
     spark.stop()
+
+
+def ensure_topic(topic: str, partitions: int = 3) -> None:
+    """Create the Kafka topic if it does not exist yet, so Bronze can start before any data is sent."""
+    from kafka.admin import KafkaAdminClient, NewTopic
+    from kafka.errors import TopicAlreadyExistsError
+
+    admin = KafkaAdminClient(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS)
+    try:
+        if topic not in set(admin.list_topics()):
+            try:
+                admin.create_topics([NewTopic(name=topic, num_partitions=partitions, replication_factor=1)])
+            except TopicAlreadyExistsError:
+                pass
+    finally:
+        admin.close()

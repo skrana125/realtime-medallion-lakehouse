@@ -1,5 +1,11 @@
-"""Streamlit UI to run and inspect the medallion pipeline. Start with: streamlit run src/dashboard.py"""
+"""Streamlit UI for the medallion pipeline. Start with: streamlit run src/dashboard.py
 
+Pick one of three data modes at the top. Each mode is a separate, isolated pipeline (own Kafka topic, Delta
+tables, checkpoints and logs) with its own validation, so the data sources never mix.
+"""
+
+import csv
+import io
 import json
 import os
 import subprocess
@@ -14,61 +20,65 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config  # noqa: E402
 import ingest  # noqa: E402
 import llm  # noqa: E402
+import validation  # noqa: E402
 
 PY = sys.executable
 SRC = Path(__file__).resolve().parent
-LOG_DIR = config.DATA_DIR / "logs"
-PID_DIR = config.DATA_DIR / "pids"
-STREAMS = {"bronze": "bronze_stream.py", "silver": "silver_stream.py", "gold": "gold_stream.py"}
-LIVE_SCRIPT = "live_wikimedia_producer.py"
-PROFILES = list(config.ALERT_PROFILES)
+STREAM_SCRIPTS = {"bronze": "bronze_stream.py", "silver": "silver_stream.py", "gold": "gold_stream.py"}
+MODES = config.MODES
 
 st.set_page_config(page_title="Medallion Lakehouse", layout="wide")
 
 
-def _pid_file(name: str) -> Path:
-    return PID_DIR / f"{name}.pid"
+# ---------------------------------------------------------------- process management (per mode)
+def child_env(mode: str) -> dict:
+    """Environment that points a child process at the mode's own topic, data folder and alert profile."""
+    return {
+        **os.environ,
+        "LAKEHOUSE_DATA_DIR": str(config.mode_dir(mode)),
+        "KAFKA_TOPIC": MODES[mode]["topic"],
+        "ALERT_PROFILE": MODES[mode]["profile"],
+    }
 
 
-def _alive(pid: int) -> bool:
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-    return str(pid) in out
+def _pid_file(mode: str, name: str) -> Path:
+    return config.mode_dir(mode) / "pids" / f"{name}.pid"
 
 
-def is_running(name: str) -> bool:
-    f = _pid_file(name)
-    return f.exists() and _alive(int(f.read_text().strip()))
+def _alive_pids() -> set[int]:
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+    return {int(row[1]) for row in csv.reader(io.StringIO(out)) if len(row) > 1 and row[1].isdigit()}
 
 
-def child_env() -> dict:
-    """Environment for child processes: carries the alert profile chosen in the sidebar."""
-    return {**os.environ, "ALERT_PROFILE": st.session_state.get("alert_profile", config.ALERT_PROFILE)}
+def is_running(mode: str, name: str, alive: set[int]) -> bool:
+    f = _pid_file(mode, name)
+    return f.exists() and int(f.read_text().strip()) in alive
 
 
-def start_stream(name: str, extra_args: list[str] | None = None) -> None:
-    script = LIVE_SCRIPT if name == "live" else STREAMS[name]
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    PID_DIR.mkdir(parents=True, exist_ok=True)
-    log = open(LOG_DIR / f"{name}.log", "ab")
+def start_process(mode: str, name: str, script: str, args: list[str] | None = None) -> None:
+    base = config.mode_dir(mode)
+    (base / "logs").mkdir(parents=True, exist_ok=True)
+    (base / "pids").mkdir(parents=True, exist_ok=True)
+    log = open(base / "logs" / f"{name}.log", "ab")
     proc = subprocess.Popen(
-        [PY, str(SRC / script), *(extra_args or [])],
+        [PY, str(SRC / script), *(args or [])],
         stdout=log,
         stderr=subprocess.STDOUT,
         cwd=str(config.BASE_DIR),
-        env=child_env(),
+        env=child_env(mode),
     )
-    _pid_file(name).write_text(str(proc.pid))
+    _pid_file(mode, name).write_text(str(proc.pid))
 
 
-def stop_stream(name: str) -> None:
-    f = _pid_file(name)
+def stop_process(mode: str, name: str) -> None:
+    f = _pid_file(mode, name)
     if f.exists():
         subprocess.run(["taskkill", "/PID", f.read_text().strip(), "/T", "/F"], capture_output=True)
         f.unlink()
 
 
-def tail(name: str, lines: int = 15) -> str:
-    f = LOG_DIR / f"{name}.log"
+def tail(mode: str, name: str, lines: int = 15) -> str:
+    f = config.mode_dir(mode) / "logs" / f"{name}.log"
     if not f.exists():
         return "(no log yet)"
     text = f.read_text(errors="replace").splitlines()
@@ -88,34 +98,43 @@ def read_table(path: str):
         return None
 
 
+# ---------------------------------------------------------------- header + mode selector
 st.title("Real-Time Medallion Lakehouse")
-st.caption(f"Kafka: {config.KAFKA_BOOTSTRAP_SERVERS} | topic: {config.KAFKA_TOPIC} | data: {config.DATA_DIR}")
 
+mode = st.radio(
+    "Choose your data source",
+    list(MODES),
+    format_func=lambda m: MODES[m]["label"],
+    horizontal=True,
+    key="mode",
+)
+cfg = MODES[mode]
+paths = config.table_paths(config.mode_dir(mode))
+alive = _alive_pids()
+st.info(cfg["blurb"])
+st.caption(
+    f"Kafka `{config.KAFKA_BOOTSTRAP_SERVERS}` | topic `{cfg['topic']}` | data `{config.mode_dir(mode)}` | "
+    f"alert thresholds: `{cfg['profile']}`"
+)
+
+# ---------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("Pipeline")
-    for name in STREAMS:
-        running = is_running(name)
-        st.write(f"**{name}**: {'running' if running else 'stopped'}")
+    st.header(f"Pipeline: {cfg['label']}")
+    for name in STREAM_SCRIPTS:
+        st.write(f"**{name}**: {'running' if is_running(mode, name, alive) else 'stopped'}")
     c1, c2 = st.columns(2)
     if c1.button("Start all", type="primary", use_container_width=True):
-        for name in STREAMS:
-            if not is_running(name):
-                start_stream(name)
+        for name, script in STREAM_SCRIPTS.items():
+            if not is_running(mode, name, alive):
+                start_process(mode, name, script)
         st.rerun()
     if c2.button("Stop all", use_container_width=True):
-        for name in STREAMS:
-            stop_stream(name)
+        for name in STREAM_SCRIPTS:
+            stop_process(mode, name)
         st.rerun()
-
-    st.header("Alert profile")
-    st.selectbox(
-        "Thresholds tuned for",
-        PROFILES,
-        index=PROFILES.index(config.ALERT_PROFILE),
-        key="alert_profile",
-        help="synthetic: amounts 5-120. wikimedia: live Wikipedia byte changes (much larger). "
-        "Restart the streams after changing it.",
-    )
+    others = [MODES[m]["label"] for m in MODES if m != mode and any(is_running(m, n, alive) for n in STREAM_SCRIPTS)]
+    if others:
+        st.warning("Also running: " + ", ".join(others) + ". Each pipeline uses its own Spark JVMs.")
 
     st.header("Gemini key (optional)")
     st.caption("Used only in this session. Without it the app falls back to Ollama.")
@@ -123,170 +142,169 @@ with st.sidebar:
     st.caption("Fallback: Ollama Cloud key (or leave empty to use local Ollama).")
     st.session_state["ollama_key"] = st.text_input("OLLAMA_API_KEY", type="password") or None
 
-tab_send, tab_data, tab_alerts, tab_quality, tab_logs = st.tabs(
-    ["Send test data", "Layer counts", "Alerts + LLM", "Quality checks", "Logs"]
+tab_input, tab_data, tab_alerts, tab_validate, tab_logs = st.tabs(
+    ["Data input", "Layer counts", "Alerts + LLM", "Validation", "Logs"]
 )
 
-with tab_send:
-    source = st.radio(
-        "Data source",
-        ["Synthetic generator", "Upload my own data", "Live Wikipedia feed (public, no key)"],
-        horizontal=True,
-        help="Both modes publish the same JSON to the same Kafka topic, so the pipeline treats them identically.",
-    )
 
-    if source.startswith("Live"):
-        st.write(
-            "Streams **real, live Wikipedia/Wikimedia edits** (public, no API key) into the pipeline. "
-            "Mapping: `amount` = absolute page-size change in bytes, `category` = wiki (enwiki, dewiki, ...), "
-            "`user_id` = editor, `device_id` = bot or human. Mass deletions and bulk imports show up as anomalies."
-        )
-        if st.session_state["alert_profile"] != "wikimedia":
-            st.warning(
-                "Alert profile is `" + st.session_state["alert_profile"] + "`. Choose `wikimedia` in the sidebar "
-                "and restart the streams; the synthetic thresholds (500) would flag a third of all edits."
+# ---------------------------------------------------------------- data input, one renderer per mode
+def render_synthetic() -> None:
+    with st.form("producer"):
+        events = st.number_input("Events", 10, 100000, 500, step=100)
+        rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
+        a, b, c, d = st.columns(4)
+        malformed = a.slider("Malformed", 0.0, 0.5, 0.02, 0.01)
+        duplicate = b.slider("Duplicate", 0.0, 0.5, 0.03, 0.01)
+        late = c.slider("Late", 0.0, 0.5, 0.03, 0.01)
+        spike = d.slider("Spike", 0.0, 0.5, 0.05, 0.01)
+        submitted = st.form_submit_button("Generate and send events", type="primary")
+    if submitted:
+        cmd = [PY, str(SRC / "producer.py"), "--events", str(events), "--rate", str(rate)]
+        cmd += ["--malformed", str(malformed), "--duplicate", str(duplicate), "--late", str(late)]
+        cmd += ["--spike", str(spike)]
+        with st.spinner("Sending ..."):
+            res = subprocess.run(
+                cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR), env=child_env("synthetic")
             )
-        wiki = st.text_input("Only this wiki (optional, e.g. enwiki)", "")
-        live_on = is_running("live")
-        st.write(f"**Live feed:** {'running' if live_on else 'stopped'}")
-        b1, b2 = st.columns(2)
-        if b1.button("Start live feed", type="primary", disabled=live_on):
-            start_stream("live", ["--wiki", wiki] if wiki.strip() else None)
-            st.rerun()
-        if b2.button("Stop live feed", disabled=not live_on):
-            stop_stream("live")
-            st.rerun()
-        st.caption("Make sure the three streams are started (sidebar) and Kafka is up. Logs are in the Logs tab.")
-    elif source == "Synthetic generator":
-        with st.form("producer"):
-            events = st.number_input("Events", 10, 100000, 500, step=100)
-            rate = st.number_input("Rate (events/sec, 0 = max)", 0, 50000, 200, step=50)
-            a, b, c, d = st.columns(4)
-            malformed = a.slider("Malformed", 0.0, 0.5, 0.02, 0.01)
-            duplicate = b.slider("Duplicate", 0.0, 0.5, 0.03, 0.01)
-            late = c.slider("Late", 0.0, 0.5, 0.03, 0.01)
-            spike = d.slider("Spike", 0.0, 0.5, 0.05, 0.01)
-            submitted = st.form_submit_button("Send events", type="primary")
-        if submitted:
-            cmd = [
-                PY,
-                str(SRC / "producer.py"),
-                "--events",
-                str(events),
-                "--rate",
-                str(rate),
-                "--malformed",
-                str(malformed),
-                "--duplicate",
-                str(duplicate),
-                "--late",
-                str(late),
-                "--spike",
-                str(spike),
-            ]
-            with st.spinner("Sending ..."):
-                res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(config.BASE_DIR))
-            st.code((res.stdout + res.stderr).strip()[-1500:] or "(no output)")
-    else:
-        st.write(
-            "Upload a **CSV, JSON or JSONL** file of transactions. Only `user_id` and `amount` are required; "
-            "everything else is filled in when missing (see the mapping below)."
+        st.code((res.stdout + res.stderr).strip()[-1500:] or "(no output)")
+    runs = validation._read_jsonl(config.mode_dir("synthetic") / "ground_truth" / "manifest.jsonl")
+    if runs:
+        st.caption(
+            f"Generator runs so far: {len(runs)} | events sent: {sum(r['sent'] for r in runs):,} | "
+            f"injected malformed: {sum(r['malformed'] for r in runs):,}, duplicates: "
+            f"{sum(r['duplicate'] for r in runs):,}, spikes: {sum(r['spikes'] for r in runs):,}. "
+            "The Validation tab reconciles the pipeline against these exact numbers."
         )
-        st.download_button("Download a sample CSV", ingest.SAMPLE_CSV, "sample_transactions.csv", "text/csv")
-        uploaded = st.file_uploader("Your data file", type=["csv", "json", "jsonl", "ndjson"])
-        if uploaded is not None:
+
+
+def render_upload() -> None:
+    st.write(
+        "Upload a **CSV, JSON or JSONL** file of transactions. Only `user_id` and `amount` are required; "
+        "the rest is filled in when missing. The file is **validated before anything is sent**."
+    )
+    st.download_button("Download a sample CSV", ingest.SAMPLE_CSV, "sample_transactions.csv", "text/csv")
+    uploaded = st.file_uploader("Your data file", type=["csv", "json", "jsonl", "ndjson"])
+    if uploaded is not None:
+        try:
+            df = ingest.read_table(uploaded.name, uploaded.getvalue())
+        except (ValueError, json.JSONDecodeError) as exc:
+            st.error(f"Could not read the file: {exc}")
+            return
+        st.caption(f"{len(df):,} rows, {len(df.columns)} columns")
+        st.dataframe(df.head(20), use_container_width=True)
+
+        suggested = ingest.suggest_mapping(list(df.columns))
+        none_option = "(not in my file)"
+        options = [none_option, *df.columns]
+        st.subheader("1. Map your columns")
+        grid = st.columns(4)
+        mapping = {}
+        for i, fld in enumerate(ingest.ALL_FIELDS):
+            default = suggested[fld] or none_option
+            choice = grid[i % 4].selectbox(
+                f"{fld}{' *' if fld in ingest.REQUIRED_FIELDS else ''}",
+                options,
+                index=options.index(default),
+                key=f"map_{fld}_{uploaded.name}",
+            )
+            mapping[fld] = None if choice == none_option else choice
+
+        st.subheader("2. Validation")
+        try:
+            events_to_send, report = ingest.build_events(df, mapping)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        for w in report.warnings:
+            st.info(w)
+        issues = ingest.validate_upload(df, mapping, events_to_send, report)
+        for issue in issues:
+            {"error": st.error, "warning": st.warning, "info": st.caption}[issue.level](issue.message)
+        blocked = any(i.level == "error" for i in issues)
+        if not blocked:
+            st.success(
+                f"File is valid: {len(report.valid_ids):,} clean rows, "
+                f"{report.likely_quarantined:,} will be quarantined."
+            )
+
+        st.subheader("3. Send")
+        st.dataframe(pd.DataFrame(events_to_send[:10]), use_container_width=True)
+        st.caption("Preview of the events that will be sent (first 10).")
+        if st.button(f"Send {len(events_to_send):,} events to Kafka", type="primary", disabled=blocked):
+            bar = st.progress(0.0)
             try:
-                df = ingest.read_table(uploaded.name, uploaded.getvalue())
-            except (ValueError, json.JSONDecodeError) as exc:
-                st.error(f"Could not read the file: {exc}")
-                df = None
-            if df is not None:
-                st.caption(f"{len(df):,} rows, {len(df.columns)} columns")
-                st.dataframe(df.head(20), use_container_width=True)
+                sent = ingest.send_events(events_to_send, topic=cfg["topic"], progress=lambda n, t: bar.progress(n / t))
+                ingest.write_upload_manifest(
+                    config.mode_dir("upload") / "uploads", uploaded.name, events_to_send, report
+                )
+                st.success(
+                    f"Sent {sent:,} events to `{cfg['topic']}`. Start the pipeline (sidebar), wait a minute or two, "
+                    "then run the Validation tab."
+                )
+            except Exception as exc:  # Kafka down, etc.
+                st.error(f"Could not publish to Kafka at {config.KAFKA_BOOTSTRAP_SERVERS}: {exc}")
 
-                suggested = ingest.suggest_mapping(list(df.columns))
-                none_option = "(not in my file)"
-                options = [none_option, *df.columns]
-                st.subheader("Map your columns")
-                grid = st.columns(4)
-                mapping = {}
-                for i, fld in enumerate(ingest.ALL_FIELDS):
-                    required = fld in ingest.REQUIRED_FIELDS
-                    default = suggested[fld] or none_option
-                    choice = grid[i % 4].selectbox(
-                        f"{fld}{' *' if required else ''}",
-                        options,
-                        index=options.index(default),
-                        key=f"map_{fld}_{uploaded.name}",
-                    )
-                    mapping[fld] = None if choice == none_option else choice
+    with st.expander("Or send a single hand-typed event"):
+        with st.form("single_event"):
+            user = st.text_input("user_id", "user_42")
+            amt = st.number_input("amount", 0.01, 1_000_000.0, 950.0)
+            cat = st.text_input("category", "gaming")
+            etype = st.text_input("event_type", "purchase")
+            go = st.form_submit_button("Send one event")
+        if go:
+            one = pd.DataFrame([{"user_id": user, "amount": str(amt), "category": cat, "event_type": etype}])
+            evts, rep = ingest.build_events(one, ingest.suggest_mapping(list(one.columns)))
+            try:
+                ingest.send_events(evts, topic=cfg["topic"])
+                ingest.write_upload_manifest(config.mode_dir("upload") / "uploads", "(single event)", evts, rep)
+                st.success(f"Sent: {json.dumps(evts[0])}")
+            except Exception as exc:
+                st.error(f"Could not publish to Kafka: {exc}")
 
-                try:
-                    events_to_send, report = ingest.build_events(df, mapping)
-                except ValueError as exc:
-                    st.warning(str(exc))
-                else:
-                    for w in report.warnings:
-                        st.info(w)
-                    if report.generated_ids:
-                        st.info(
-                            "No event_id column: a stable id is derived from each row, so uploading the "
-                            "same file twice will not create duplicates."
-                        )
-                    if report.likely_quarantined:
-                        st.warning(
-                            f"{report.likely_quarantined:,} row(s) have a missing user, an unreadable amount "
-                            "or an unreadable timestamp. They are still sent and will land in the "
-                            "quarantine table instead of being dropped silently."
-                        )
-                    st.dataframe(pd.DataFrame(events_to_send[:10]), use_container_width=True)
-                    st.caption("Preview of the events that will be sent (first 10).")
-                    if st.button(f"Send {len(events_to_send):,} events to Kafka", type="primary"):
-                        bar = st.progress(0.0)
-                        try:
-                            sent = ingest.send_events(events_to_send, progress=lambda n, total: bar.progress(n / total))
-                            st.success(
-                                f"Sent {sent:,} events to topic `{config.KAFKA_TOPIC}`. Start the pipeline "
-                                "(sidebar) and check the Layer counts tab."
-                            )
-                        except Exception as exc:  # Kafka down, etc.
-                            st.error(f"Could not publish to Kafka at {config.KAFKA_BOOTSTRAP_SERVERS}: {exc}")
 
-        with st.expander("Or paste a single event"):
-            with st.form("single_event"):
-                user = st.text_input("user_id", "user_42")
-                amt = st.number_input("amount", 0.0, 1_000_000.0, 950.0)
-                cat = st.text_input("category", "gaming")
-                etype = st.text_input("event_type", "purchase")
-                go = st.form_submit_button("Send one event")
-            if go:
-                one = pd.DataFrame([{"user_id": user, "amount": str(amt), "category": cat, "event_type": etype}])
-                evts, _ = ingest.build_events(one, ingest.suggest_mapping(list(one.columns)))
-                try:
-                    ingest.send_events(evts)
-                    st.success(f"Sent: {json.dumps(evts[0])}")
-                except Exception as exc:
-                    st.error(f"Could not publish to Kafka: {exc}")
+def render_live() -> None:
+    st.write(
+        "Streams **real, live Wikipedia/Wikimedia edits** (public, no API key). `amount` = absolute page-size "
+        "change in bytes, `category` = wiki (enwiki, dewiki, ...), `user_id` = editor, `device_id` = bot or human. "
+        "Mass deletions and bulk imports show up as anomalies. Nothing synthetic can enter this pipeline."
+    )
+    wiki = st.text_input("Only this wiki (optional, e.g. enwiki)", "")
+    live_on = is_running("live", "feed", alive)
+    st.write(f"**Live feed:** {'running' if live_on else 'stopped'}")
+    b1, b2 = st.columns(2)
+    if b1.button("Start live feed", type="primary", disabled=live_on):
+        start_process("live", "feed", "live_wikimedia_producer.py", ["--wiki", wiki] if wiki.strip() else None)
+        st.rerun()
+    if b2.button("Stop live feed", disabled=not live_on):
+        stop_process("live", "feed")
+        st.rerun()
+    st.caption("Also press **Start all** in the sidebar so Bronze, Silver and Gold process the feed.")
+
+
+with tab_input:
+    {"synthetic": render_synthetic, "upload": render_upload, "live": render_live}[mode]()
+
+# ---------------------------------------------------------------- layer counts
 with tab_data:
     if st.button("Refresh counts"):
         pass
     cols = st.columns(4)
-    for col, (label, path) in zip(
+    for col, (label, key) in zip(
         cols,
         [
-            ("Bronze events", config.BRONZE_EVENTS_PATH),
-            ("Quarantine", config.BRONZE_QUARANTINE_PATH),
-            ("Silver events", config.SILVER_EVENTS_PATH),
-            ("Gold alerts", config.GOLD_ALERTS_PATH),
+            ("Bronze events", "bronze"),
+            ("Quarantine", "quarantine"),
+            ("Silver events", "silver"),
+            ("Gold alerts", "alerts"),
         ],
     ):
-        df = read_table(path)
-        col.metric(label, "n/a" if df is None else f"{df.count():,}", border=True)
-    gold = read_table(config.GOLD_METRICS_PATH)
+        table = read_table(paths[key])
+        col.metric(label, "n/a" if table is None else f"{table.count():,}", border=True)
+    gold = read_table(paths["metrics"])
     if gold is not None:
         st.subheader("Latest gold category windows")
         st.dataframe(gold.orderBy("window_start", ascending=False).limit(50).toPandas(), use_container_width=True)
-    quarantine = read_table(config.BRONZE_QUARANTINE_PATH)
+    quarantine = read_table(paths["quarantine"])
     if quarantine is not None:
         st.subheader("Quarantined records")
         st.dataframe(
@@ -294,15 +312,11 @@ with tab_data:
             use_container_width=True,
         )
 
+# ---------------------------------------------------------------- alerts
 with tab_alerts:
-    alerts = read_table(config.GOLD_ALERTS_PATH)
+    alerts = read_table(paths["alerts"])
     if alerts is None or alerts.isEmpty():
-        st.info("No alerts yet. Start the pipeline and send data with a few spikes.")
-    elif "event_ts" not in alerts.columns:
-        st.warning(
-            "This alerts table uses an older schema. Point LAKEHOUSE_DATA_DIR at a fresh folder "
-            "(or delete the old gold tables and the gold checkpoint) and restart the streams."
-        )
+        st.info("No alerts yet. Start the pipeline and send data (synthetic: raise the Spike rate).")
     else:
         pdf = alerts.orderBy("event_ts", ascending=False).limit(100).toPandas()
         st.dataframe(pdf, use_container_width=True)
@@ -320,21 +334,55 @@ with tab_alerts:
             st.caption(f"Answered by: **{provider}**")
             st.write(text)
 
-with tab_quality:
-    if st.button("Run quality checks", type="primary"):
-        report = config.DATA_DIR / "quality_report.json"
-        with st.spinner("Running checks ..."):
-            res = subprocess.run(
-                [PY, str(SRC / "quality_checks.py"), "--report-path", str(report)],
-                env=child_env(),
-                capture_output=True,
-                text=True,
-                cwd=str(config.BASE_DIR),
-            )
-        st.success("All checks passed") if res.returncode == 0 else st.error("Some checks failed")
-        st.code("\n".join(line for line in res.stdout.splitlines() if "BlockManager" not in line)[-3000:])
+# ---------------------------------------------------------------- validation
+WHAT_IS_CHECKED = {
+    "synthetic": "Medallion checks on this pipeline's tables, plus exact reconciliation against what the generator "
+    "recorded (events sent, malformed injected, unique valid events) and alert precision / recall against the "
+    "injected spikes.",
+    "upload": "Medallion checks on this pipeline's tables, plus exact reconciliation against your uploaded files: "
+    "every row arrived, invalid rows were quarantined (predicted count matches), every valid row reached Silver, "
+    "and Silver contains nothing you did not upload.",
+    "live": "Medallion checks on this pipeline's tables, plus proof the data is real: every event_id is a Wikimedia "
+    "`<wiki>:<number>` id, wiki names are valid, only edit/new events, no synthetic ids, no future timestamps, "
+    "and the feed is recent.",
+}
+with tab_validate:
+    st.write(WHAT_IS_CHECKED[mode])
+    st.caption("Wait until the streams have caught up before validating; lower counts than sent mean still in flight.")
+    if st.button(f"Run validation for: {cfg['label']}", type="primary"):
+        with st.spinner("Validating ..."):
+            try:
+                st.session_state[f"validation_{mode}"] = validation.run_mode_validation(mode, get_spark())
+            except Exception as exc:
+                st.session_state[f"validation_{mode}"] = None
+                st.error(f"Validation could not run: {exc}")
+    results = st.session_state.get(f"validation_{mode}")
+    if results:
+        failed = [r for r in results if not r.passed]
+        (st.success if not failed else st.error)(
+            f"{len(results) - len(failed)} of {len(results)} checks passed"
+            + ("" if not failed else f" | {len(failed)} failed")
+        )
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "status": "PASS" if r.passed else "FAIL",
+                        "layer": r.layer,
+                        "check": r.check_name,
+                        "observed": r.observed,
+                        "expected": r.expected,
+                    }
+                    for r in results
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
+# ---------------------------------------------------------------- logs
 with tab_logs:
-    for name in [*STREAMS, "live"]:
+    names = [*STREAM_SCRIPTS, *(["feed"] if mode == "live" else [])]
+    for name in names:
         st.subheader(name)
-        st.code(tail(name))
+        st.code(tail(mode, name))

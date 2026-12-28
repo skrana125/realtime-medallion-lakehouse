@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import requests
 
+import config
 from config import KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC
 
 STREAM_URL = "https://stream.wikimedia.org/v2/stream/recentchange"
@@ -109,6 +110,7 @@ def main() -> None:
 
     from kafka import KafkaProducer
 
+    config.ensure_topic(args.topic)
     producer = KafkaProducer(
         bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
         key_serializer=str.encode,

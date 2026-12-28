@@ -70,7 +70,8 @@ def route_bronze_batch(batch_df: DataFrame, batch_id: int, app_id: str = "bronze
             & F.to_timestamp("parsed.event_ts").isNotNull()
             & F.col("parsed.event_type").isNotNull()
             & F.col("parsed.category").isNotNull()
-            & F.col("parsed.amount").isNotNull(),
+            & F.col("parsed.amount").isNotNull()
+            & (F.col("parsed.amount") > 0),
         )
         .persist()
     )
@@ -110,6 +111,7 @@ def route_bronze_batch(batch_df: DataFrame, batch_id: int, app_id: str = "bronze
 
 
 def start_bronze(spark: SparkSession, trigger_interval: str = TRIGGER_INTERVAL):
+    config.ensure_topic(KAFKA_TOPIC)
     kafka_stream = (
         spark.readStream.format("kafka")
         .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)

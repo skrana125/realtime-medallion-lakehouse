@@ -22,15 +22,17 @@ AMOUNT_REASONS = ("HIGH_Z_SCORE_SPIKE", "AMOUNT_THRESHOLD_BREACH")
 SEPARABLE_AMOUNT = 200.0
 
 
-def evaluate(spark, truth_path: Path) -> dict:
+def evaluate(
+    spark, truth_path: Path, silver_path: str = SILVER_EVENTS_PATH, alerts_path: str = GOLD_ALERTS_PATH
+) -> dict:
     if not truth_path.exists():
         return {"error": f"No ground truth at {truth_path}: only synthetic producer runs record injected spikes."}
     truth = spark.read.json(str(truth_path)).select("event_id", F.col("amount").alias("truth_amount"))
-    silver_ids = spark.read.format("delta").load(SILVER_EVENTS_PATH).select("event_id")
+    silver_ids = spark.read.format("delta").load(silver_path).select("event_id")
     # Only spikes that reached Silver can be detected (the rest were quarantined/dropped as malformed)
     truth = truth.join(silver_ids, "event_id", "left_semi").distinct()
 
-    alerts = spark.read.format("delta").load(GOLD_ALERTS_PATH)
+    alerts = spark.read.format("delta").load(alerts_path)
     amount_alert_ids = alerts.filter(F.col("alert_reason").isin(*AMOUNT_REASONS)).select("event_id").distinct()
 
     flagged = amount_alert_ids.count()

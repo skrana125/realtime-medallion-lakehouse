@@ -1,4 +1,4 @@
-﻿# Real-Time Medallion Lakehouse & Anomaly Detection Pipeline
+# Real-Time Medallion Lakehouse & Anomaly Detection Pipeline
 
 Kafka (KRaft, 4.4.0) -> PySpark Structured Streaming -> Delta Lake (Bronze -> Silver -> Gold)
 with Liquid Clustering, rolling-window anomaly detection, a Streamlit test UI and an LLM
@@ -63,35 +63,40 @@ flowchart LR
 streamlit run src\dashboard.py --server.address 127.0.0.1
 ```
 
-Start/stop the streams, send data, see layer counts, alerts, run quality checks, and explain an alert with the LLM.
+Pick a data mode, start/stop its streams, send data, see layer counts and alerts, run that mode's validation, and explain an alert with the LLM.
 
-### Real data or synthetic data
+### Three data modes (one UI selector)
 
-The pipeline only sees JSON on the Kafka topic, so both sources are handled identically:
+The top of the dashboard has a selector with three modes. **Each mode is its own isolated pipeline** with
+its own Kafka topic (`lakehouse.synthetic`, `lakehouse.upload`, `lakehouse.live`), Delta tables,
+checkpoints, logs and alert thresholds under `<data dir>/modes/<mode>/`, so the sources never mix and each
+one is validated on its own. The sidebar's Start all / Stop all and the Layer counts, Alerts and Validation
+tabs all follow the selected mode.
 
-- **Synthetic** (default): `src/producer.py`, or the UI's "Synthetic generator" mode, injects
-  malformed/duplicate/late/spike events.
-- **Your own data**: in the UI choose "Upload my own data" and upload a CSV, JSON or JSONL file.
-  Columns are auto-matched (`customer`->`user_id`, `price`->`amount`, `timestamp`->`event_ts`, ...)
-  and you can correct the mapping before sending. Only `user_id` and `amount` are required; a missing
-  `event_id` is derived from a hash of the row (re-uploading a file creates no duplicates), a missing
-  timestamp becomes the upload time, and missing `event_type`/`category` get defaults. Rows with an
-  unreadable amount/timestamp or no user are still sent and end up in the quarantine table.
-  From the command line: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
-  The UI can also send a single hand-typed event.
-- **Live public data (no key)**: `python src\live_wikimedia_producer.py` streams real Wikipedia edits
-  from the Wikimedia EventStreams SSE feed into the same topic; in the UI choose "Live Wikipedia feed".
-  Each edit/new-page change becomes an event: `amount` = absolute page-size change in bytes,
-  `category` = wiki (enwiki, dewiki, ...), `user_id` = editor, `device_id` = bot/human,
-  `event_id` = `<wiki>:<recentchange id>`. Canary, log, categorize and zero-byte events are skipped
-  and counted. It reconnects with backoff and resumes via `Last-Event-ID`; replays are harmless
-  because Silver dedups on `event_id`. Options: `--wiki enwiki`, `--since <ISO time>`, `--limit N`.
-  Byte changes are far larger than the synthetic 5-120 amounts, so run the streams with
-  `ALERT_PROFILE=wikimedia` (a sidebar selector in the UI; restart the streams after changing it).
-  Measured on the live feed: median change ~300 bytes, p99 ~8,000, heavy tailed.
-- Alert precision/recall (`evaluate_alerts.py`) needs the synthetic ground truth and is not available
-  for real data. Quality checks do not restrict `category` or `event_type` to fixed values.
+| Mode | Input | What the **Validation** tab proves |
+| ---- | ----- | ---------------------------------- |
+| Synthetic data generator | `producer.py` with adjustable malformed/duplicate/late/spike rates | Exact reconciliation against the generator's manifest (events sent, malformed injected = quarantined, unique valid events = Silver rows) plus alert precision and recall against the injected spikes |
+| Upload my own file | CSV / JSON / JSONL, column mapping, `ingest.py` | The file is validated **before** sending (numeric amount, valid timestamps, duplicate mappings, 50% invalid-rows guard, row limit). Afterwards: every row arrived, the predicted invalid rows were quarantined exactly, every valid row reached Silver and Silver holds nothing you did not upload |
+| Real-time public feed | `live_wikimedia_producer.py` (Wikimedia EventStreams, no key) | Every event is a real Wikimedia event: `<wiki>:<number>` ids matching the wiki, valid wiki names, only edit/new events, no synthetic UUID ids, no future timestamps, recent data |
 
+All modes also run the generic medallion checks on their own tables (schema, nulls, duplicates,
+Bronze -> Silver -> Gold reconciliation, alert rules with that mode's thresholds). CLI:
+`python src\validation.py --mode synthetic|upload|live`.
+
+Upload details: only `user_id` and `amount` are required. A missing `event_id` is a hash of the row
+(re-uploading a file creates no duplicates), a missing timestamp becomes the upload time, and missing
+`event_type`/`category` get defaults. Rows with an unreadable or non-positive amount, an unreadable
+timestamp or no user are still sent and land in the quarantine table, never dropped silently.
+CLI: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
+
+Live details: `amount` = absolute page-size change in bytes, `category` = wiki, `user_id` = editor,
+`device_id` = bot/human, `event_id` = `<wiki>:<recentchange id>`. Canary, log, categorize and zero-byte
+events are skipped and counted. It reconnects with backoff and resumes via `Last-Event-ID`; replays are
+harmless because Silver dedups on `event_id`. Options: `--wiki enwiki`, `--since <ISO time>`, `--limit N`.
+Byte changes are much larger than the synthetic 5-120 amounts, so the live mode uses the `wikimedia`
+alert profile (`ALERT_PROFILE`; thresholds in `src/config.py`).
+
+Alert precision/recall needs the synthetic generator's ground truth and only applies to that mode.
 ### LLM (Gemini -> Ollama)
 
 `src/llm.py` tries Gemini first (`GEMINI_API_KEY`, optional `GEMINI_MODEL`). On a missing key,
@@ -102,7 +107,7 @@ Keys come from the environment (or the UI password box); nothing is stored.
 
 ### Config via environment
 
-Copy `.env.example`. Main variables: `LAKEHOUSE_DATA_DIR`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`,
+Copy `.env.example`. Main variables: `LAKEHOUSE_DATA_DIR`, `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_TOPIC`, `LAKEHOUSE_TOPIC_PREFIX`, `ALERT_PROFILE`,
 `WATERMARK_DELAY`, `TRIGGER_INTERVAL`, `MAX_OFFSETS_PER_TRIGGER`, `LOG_LEVEL`, and the alert
 thresholds (`ALERT_ZSCORE`, `ALERT_MIN_BASELINE_EVENTS`, `ALERT_AMOUNT_ABS`, `ALERT_BASELINE_MINUTES`,
 `USER_VELOCITY_WINDOW_SECONDS`, `USER_VELOCITY_THRESHOLD`).

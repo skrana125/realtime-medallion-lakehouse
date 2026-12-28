@@ -1,7 +1,7 @@
 import argparse
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,6 +9,7 @@ from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from checks_common import CheckResult
 from config import (
     ALERT_AMOUNT_ABS,
     BRONZE_EVENTS_PATH,
@@ -69,15 +70,6 @@ GOLD_ALERTS_REQUIRED_COLS = {
 }
 
 
-@dataclass
-class CheckResult:
-    layer: str
-    check_name: str
-    passed: bool
-    observed: str
-    expected: str
-
-
 def _load_delta_if_exists(spark: SparkSession, path: str) -> DataFrame | None:
     if DeltaTable.isDeltaTable(spark, path):
         return spark.read.format("delta").load(path)
@@ -123,8 +115,8 @@ def _check_freshness(
     ts_col: str,
     max_staleness_minutes: float,
 ) -> None:
-    max_ts = df.agg(F.max(ts_col)).collect()[0][0]
-    if max_ts is None:
+    max_epoch = df.agg(F.max(F.unix_timestamp(ts_col))).collect()[0][0]
+    if max_epoch is None:
         results.append(
             CheckResult(
                 layer=layer,
@@ -136,8 +128,7 @@ def _check_freshness(
         )
         return
 
-    if max_ts.tzinfo is None:
-        max_ts = max_ts.replace(tzinfo=timezone.utc)
+    max_ts = datetime.fromtimestamp(max_epoch, tz=timezone.utc)
     age_minutes = (datetime.now(timezone.utc) - max_ts).total_seconds() / 60.0
     results.append(
         CheckResult(
@@ -154,16 +145,28 @@ def run_checks(
     max_quarantine_pct: float,
     max_watermark_drop_pct: float,
     max_staleness_minutes: float | None,
+    paths: dict[str, str] | None = None,
+    spark: SparkSession | None = None,
+    alert_amount_abs: float = ALERT_AMOUNT_ABS,
+    velocity_threshold: float = USER_VELOCITY_THRESHOLD,
 ) -> list[CheckResult]:
-    spark = build_spark_session("LakehouseDataQualityChecks")
+    paths = paths or {
+        "bronze": BRONZE_EVENTS_PATH,
+        "quarantine": BRONZE_QUARANTINE_PATH,
+        "silver": SILVER_EVENTS_PATH,
+        "metrics": GOLD_METRICS_PATH,
+        "alerts": GOLD_ALERTS_PATH,
+    }
+    owns_spark = spark is None
+    spark = spark or build_spark_session("LakehouseDataQualityChecks")
     results: list[CheckResult] = []
 
     try:
-        bronze_df = _load_delta_if_exists(spark, BRONZE_EVENTS_PATH)
-        quarantine_df = _load_delta_if_exists(spark, BRONZE_QUARANTINE_PATH)
-        silver_df = _load_delta_if_exists(spark, SILVER_EVENTS_PATH)
-        gold_metrics_df = _load_delta_if_exists(spark, GOLD_METRICS_PATH)
-        gold_alerts_df = _load_delta_if_exists(spark, GOLD_ALERTS_PATH)
+        bronze_df = _load_delta_if_exists(spark, paths["bronze"])
+        quarantine_df = _load_delta_if_exists(spark, paths["quarantine"])
+        silver_df = _load_delta_if_exists(spark, paths["silver"])
+        gold_metrics_df = _load_delta_if_exists(spark, paths["metrics"])
+        gold_alerts_df = _load_delta_if_exists(spark, paths["alerts"])
 
         bronze_count = 0
         bronze_distinct_ids = 0
@@ -291,10 +294,10 @@ def run_checks(
                 bad_alerts = gold_alerts_df.filter(
                     ~F.col("alert_reason").isin(*VALID_ALERT_REASONS)
                     | ((F.col("alert_reason") == "HIGH_Z_SCORE_SPIKE") & ~(F.col("z_score") > 0))
-                    | ((F.col("alert_reason") == "AMOUNT_THRESHOLD_BREACH") & ~(F.col("amount") >= ALERT_AMOUNT_ABS))
+                    | ((F.col("alert_reason") == "AMOUNT_THRESHOLD_BREACH") & ~(F.col("amount") >= alert_amount_abs))
                     | (
                         (F.col("alert_reason") == "USER_SPEND_VELOCITY")
-                        & ~(F.col("user_spend_window") >= USER_VELOCITY_THRESHOLD)
+                        & ~(F.col("user_spend_window") >= velocity_threshold)
                     )
                 ).count()
                 results.append(
@@ -339,7 +342,8 @@ def run_checks(
             )
 
     finally:
-        spark.stop()
+        if owns_spark:
+            spark.stop()
 
     return results
 

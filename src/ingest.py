@@ -50,6 +50,7 @@ class IngestReport:
     sendable: int = 0
     likely_quarantined: int = 0
     generated_ids: bool = False
+    valid_ids: set[str] = field(default_factory=set)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -154,12 +155,104 @@ def build_events(
             "device_id": row_vals["device_id"],
             "amount": amt,
         }
-        if event["user_id"] is None or event["event_ts"] is None or amt is None:
+        if event["user_id"] is None or event["event_ts"] is None or amt is None or amt <= 0:
             report.likely_quarantined += 1
+        else:
+            report.valid_ids.add(event_id)
         events.append(event)
 
     report.sendable = len(events)
     return events, report
+
+
+@dataclass
+class Issue:
+    level: str  # "error" blocks sending, "warning" does not
+    message: str
+
+
+MAX_UPLOAD_ROWS = 200_000
+MAX_INVALID_SHARE = 0.5
+
+
+def validate_upload(
+    df: pd.DataFrame, mapping: dict[str, str | None], events: list[dict], report: IngestReport
+) -> list[Issue]:
+    """Checks run BEFORE anything is sent. Any `error` issue blocks the send button."""
+    issues: list[Issue] = []
+    if len(df) == 0:
+        return [Issue("error", "The file has no data rows.")]
+    if len(df) > MAX_UPLOAD_ROWS:
+        issues.append(
+            Issue("error", f"{len(df):,} rows exceeds the {MAX_UPLOAD_ROWS:,}-row upload limit; split the file.")
+        )
+    chosen = [c for c in mapping.values() if c]
+    for dup in sorted({c for c in chosen if chosen.count(c) > 1}):
+        issues.append(Issue("error", f"Column `{dup}` is mapped to more than one field."))
+
+    amount = pd.to_numeric(df[mapping["amount"]], errors="coerce")
+    numeric_share = float(amount.notna().mean())
+    if numeric_share == 0:
+        issues.append(Issue("error", f"`{mapping['amount']}` contains no numbers, so it cannot be the amount column."))
+    elif numeric_share < 0.9:
+        issues.append(Issue("warning", f"Only {numeric_share:.0%} of `{mapping['amount']}` is numeric."))
+    non_positive = int((amount <= 0).sum())
+    if non_positive:
+        issues.append(Issue("warning", f"{non_positive:,} row(s) have an amount <= 0; the pipeline quarantines them."))
+    invalid_share = report.likely_quarantined / report.sendable if report.sendable else 0.0
+    if invalid_share > MAX_INVALID_SHARE:
+        issues.append(
+            Issue(
+                "error",
+                f"{report.likely_quarantined:,} of {report.sendable:,} rows ({invalid_share:.0%}) are invalid. "
+                "This usually means a wrong column mapping.",
+            )
+        )
+    elif report.likely_quarantined:
+        issues.append(
+            Issue("warning", f"{report.likely_quarantined:,} row(s) are invalid and will be quarantined, not dropped.")
+        )
+    if not report.valid_ids:
+        issues.append(Issue("error", "No row in this file is valid with the current mapping."))
+
+    ids = pd.Series([e["event_id"] for e in events])
+    repeated = int(ids.duplicated().sum())
+    if repeated:
+        issues.append(Issue("warning", f"{repeated:,} repeated event_id value(s): Silver keeps one row per event_id."))
+
+    now = datetime.now(timezone.utc)
+    stamps = pd.to_datetime(pd.Series([e["event_ts"] for e in events]), utc=True, errors="coerce").dropna()
+    if len(stamps):
+        future = int((stamps > pd.Timestamp(now) + pd.Timedelta(days=1)).sum())
+        if future:
+            issues.append(Issue("warning", f"{future:,} timestamp(s) are more than a day in the future."))
+        issues.append(
+            Issue("info", f"Timestamps span {stamps.min():%Y-%m-%d %H:%M} to {stamps.max():%Y-%m-%d %H:%M} UTC.")
+        )
+    return issues
+
+
+def write_upload_manifest(directory, filename: str, events: list[dict], report: IngestReport) -> None:
+    """Record what an upload should produce, so the Validation tab can reconcile the pipeline against it."""
+    from pathlib import Path
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "uploads.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "file": filename,
+                    "sent": len(events),
+                    "expected_quarantined": report.likely_quarantined,
+                    "expected_unique_valid": len(report.valid_ids),
+                    "at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            + "\n"
+        )
+    with (directory / "valid_ids.txt").open("a", encoding="utf-8") as fh:
+        fh.writelines(f"{i}\n" for i in sorted(report.valid_ids))
 
 
 def send_events(
@@ -170,6 +263,9 @@ def send_events(
 ) -> int:
     from kafka import KafkaProducer
 
+    import config
+
+    config.ensure_topic(topic)
     producer = KafkaProducer(
         bootstrap_servers=bootstrap_servers,
         key_serializer=lambda k: (k or "").encode(),
