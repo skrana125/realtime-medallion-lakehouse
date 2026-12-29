@@ -20,9 +20,6 @@ import config
 from checks_common import CheckResult
 from quality_checks import run_checks
 
-WIKI_EVENT_ID = r"^[a-z0-9_\-]+:\d+$"
-WIKI_NAME = r"^[a-z0-9_\-]+$"
-
 
 def _read_jsonl(path: Path) -> list[dict]:
     if not path.exists():
@@ -184,47 +181,136 @@ def validate_upload(spark: SparkSession, data_dir: Path, paths: dict[str, str]) 
     return results
 
 
-def validate_live(spark: SparkSession, data_dir: Path, paths: dict[str, str]) -> list[CheckResult]:
+UUID_ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"  # the synthetic producer's bare uuid4 ids
+
+# What a genuine event from each public feed looks like. The mappers in live_feeds.py must produce events that
+# satisfy these rules (tests/test_live_feeds.py enforces that), and anything else in a live pipeline is a defect.
+LIVE_RULES = {
+    "coinbase": {
+        "id": r"^[A-Z0-9]+-[A-Z0-9]+:\d+$",
+        "category": r"^[A-Z0-9]+-[A-Z0-9]+$",
+        "types": ["trade"],
+        "devices": ["buy", "sell"],
+        "amount_max": 1e8,
+        "whole": False,
+        "max_lag_min": 15,
+        "consistency": ("category matches the id's product", "split(event_id, ':')[0] = category"),
+    },
+    "bluesky": {
+        "id": r"^did:[a-z]+:[A-Za-z0-9._%-]+:[a-z0-9]+$",
+        "category": r"^[a-z]{2,12}(-[a-z0-9]+)*$|^und$",
+        "types": ["post", "reply"],
+        "devices": None,
+        "amount_max": 3000,
+        "whole": True,
+        "max_lag_min": 15,
+        "consistency": ("user is the DID inside the id", "startswith(event_id, concat(user_id, ':'))"),
+    },
+    "wikimedia": {
+        "id": r"^[a-z0-9_\-]+:\d+$",
+        "category": r"^[a-z0-9_\-]+$",
+        "types": ["edit", "new"],
+        "devices": ["bot", "human"],
+        "amount_max": 2.5e6,
+        "whole": True,
+        "max_lag_min": 15,
+        "consistency": ("category matches the id's wiki", "split(event_id, ':')[0] = category"),
+    },
+    "flights": {
+        "id": r"^~?[0-9a-f]{6}:\d+$",  # "~" marks a non-ICAO (TIS-B) address
+        "category": r"^([A-D][0-7]|none)$",
+        "types": ["position"],
+        "devices": None,
+        "amount_max": 1500,
+        "whole": False,
+        "max_lag_min": 15,
+        "consistency": ("user is the aircraft hex in the id", "split(event_id, ':')[0] = user_id"),
+    },
+    "citibike": {
+        "id": r"^[0-9a-zA-Z\-]+:\d+$",
+        "category": r"^(small|medium|large|unknown)$",
+        "types": ["status"],
+        "devices": None,
+        "amount_max": 500,
+        "whole": True,
+        "max_lag_min": 25,
+        "consistency": ("user is the station id in the id", "startswith(event_id, concat(user_id, ':'))"),
+    },
+    "earthquakes": {
+        "id": r"^[a-z]{2}[a-z0-9]+$",
+        "category": r"^[a-z_]+$",
+        "types": ["quake"],
+        "devices": None,
+        "amount_max": 10.0,
+        "whole": False,
+        "max_lag_min": 25 * 60,
+        "consistency": ("id starts with the reporting network", "startswith(event_id, user_id)"),
+    },
+}
+
+
+def validate_live(spark: SparkSession, data_dir: Path, paths: dict[str, str], source: str) -> list[CheckResult]:
+    layer, rules = f"live:{source}", LIVE_RULES[source]
     silver = _delta(spark, paths["silver"])
     if silver is None:
-        return [_result("live", "tables_present", False, "no live data yet", "start the feed and the pipeline")]
+        return [_result(layer, "tables_present", False, "no live data yet", "start the feed and the pipeline")]
     total = silver.count()
     if total == 0:
-        return [_result("live", "non_empty", False, "0 rows", "> 0 rows")]
+        return [_result(layer, "non_empty", False, "0 rows", "> 0 rows")]
 
-    bad_ids = silver.filter(~F.col("event_id").rlike(WIKI_EVENT_ID)).count()
-    bad_wiki = silver.filter(~F.col("category").rlike(WIKI_NAME)).count()
-    non_wiki_pair = silver.filter(F.split("event_id", ":").getItem(0) != F.col("category")).count()
-    bad_type = silver.filter(~F.col("event_type").isin("edit", "new")).count()
-    bad_device = silver.filter(~F.col("device_id").isin("bot", "human")).count()
-    # Compare epoch seconds: collect() hands back naive local-time datetimes, which are easy to mislabel as UTC
+    def count_bad(cond) -> int:
+        return silver.filter(cond).count()
+
+    bad_id = count_bad(~F.col("event_id").rlike(rules["id"]))
+    bad_cat = count_bad(~F.col("category").rlike(rules["category"]))
+    bad_type = count_bad(~F.col("event_type").isin(*rules["types"]))
+    bad_consistency = count_bad(~F.expr(rules["consistency"][1]))
+    bad_amount = count_bad((F.col("amount") <= 0) | (F.col("amount") > rules["amount_max"]))
+    synthetic = count_bad(F.col("event_id").rlike(UUID_ID))
     now = datetime.now(timezone.utc)
-    lo_s, hi_s = silver.agg(F.min(F.unix_timestamp("event_ts")), F.max(F.unix_timestamp("event_ts"))).collect()[0]
-    lo = datetime.fromtimestamp(lo_s, tz=timezone.utc)
-    hi = datetime.fromtimestamp(hi_s, tz=timezone.utc)
-    in_future = silver.filter(F.col("event_ts") > F.lit(now + timedelta(minutes=5))).count()
-    age_min = (now - hi).total_seconds() / 60.0
-    synthetic_leak = silver.filter(F.col("event_id").rlike(r"^[0-9a-f]{8}-[0-9a-f]{4}-")).count()
-    distinct_wikis = silver.select("category").distinct().count()
+    future = count_bad(F.col("event_ts") > F.lit(now + timedelta(minutes=5)))
+    # Seconds between the real-world event and Bronze ingesting it; epoch math avoids local-time/UTC mix-ups
+    lag = F.unix_timestamp("ingest_ts") - F.unix_timestamp("event_ts")
+    lag_p95 = silver.agg(F.percentile_approx(lag, 0.95)).collect()[0][0] / 60.0
+    categories = silver.select("category").distinct().count()
 
-    return [
+    results = [
+        _result(layer, "event_ids_match_source_format", bad_id == 0, f"{bad_id:,} / {total:,} malformed ids", "0"),
+        _result(layer, "category_values_valid", bad_cat == 0, f"{bad_cat:,} invalid ({categories} distinct)", "0"),
+        _result(layer, "event_types_valid", bad_type == 0, f"{bad_type:,} not in {rules['types']}", "0"),
         _result(
-            "live", "event_ids_are_wikimedia_ids", bad_ids == 0, f"{bad_ids:,} / {total:,} not `<wiki>:<number>`", "0"
+            layer,
+            "ids_consistent_with_fields",
+            bad_consistency == 0,
+            f"{bad_consistency:,} mismatches",
+            rules["consistency"][0],
         ),
-        _result("live", "id_prefix_matches_wiki", non_wiki_pair == 0, f"{non_wiki_pair:,} mismatches", "0"),
-        _result("live", "wiki_names_valid", bad_wiki == 0, f"{bad_wiki:,} invalid wiki names", "0"),
-        _result("live", "only_edit_and_new_events", bad_type == 0, f"{bad_type:,} other event types", "0"),
-        _result("live", "device_is_bot_or_human", bad_device == 0, f"{bad_device:,} invalid", "0"),
-        _result("live", "no_synthetic_ids_present", synthetic_leak == 0, f"{synthetic_leak:,} UUID-style ids", "0"),
-        _result("live", "no_future_timestamps", in_future == 0, f"{in_future:,} events in the future", "0"),
         _result(
-            "live",
-            "feed_is_recent",
-            age_min <= 24 * 60,
-            f"newest event {age_min:.1f} min old; data spans {lo:%H:%M} to {hi:%H:%M} UTC; {distinct_wikis} wikis",
-            "newest event within 24h",
+            layer,
+            "amount_in_plausible_range",
+            bad_amount == 0,
+            f"{bad_amount:,} outside (0, {rules['amount_max']:g}]",
+            "0",
+        ),
+        _result(layer, "no_synthetic_ids_present", synthetic == 0, f"{synthetic:,} bare UUID ids", "0"),
+        _result(layer, "no_future_timestamps", future == 0, f"{future:,} events in the future", "0"),
+        _result(
+            layer,
+            "ingested_in_near_real_time",
+            lag_p95 <= rules["max_lag_min"],
+            f"p95 lag between event and ingestion {lag_p95:.1f} min",
+            f"<= {rules['max_lag_min']} min",
         ),
     ]
+    if rules["devices"]:
+        bad_device = count_bad(~F.col("device_id").isin(*rules["devices"]))
+        results.append(
+            _result(layer, "device_values_valid", bad_device == 0, f"{bad_device:,} invalid", str(rules["devices"]))
+        )
+    if rules["whole"]:
+        fractional = count_bad(F.col("amount") != F.floor("amount"))
+        results.append(_result(layer, "amount_is_whole_number", fractional == 0, f"{fractional:,} fractional", "0"))
+    return results
 
 
 def run_mode_validation(mode: str, spark: SparkSession | None = None) -> list[CheckResult]:
@@ -244,7 +330,10 @@ def run_mode_validation(mode: str, spark: SparkSession | None = None) -> list[Ch
             alert_amount_abs=thresholds["amount_abs"],
             velocity_threshold=thresholds["velocity_threshold"],
         )
-        specific = {"synthetic": validate_synthetic, "upload": validate_upload, "live": validate_live}[mode]
+        group = config.MODES[mode]["group"]
+        if group == "live":
+            return results + validate_live(spark, data_dir, paths, config.MODES[mode]["source"])
+        specific = {"synthetic": validate_synthetic, "upload": validate_upload}[group]
         return results + specific(spark, data_dir, paths)
     finally:
         if owns:

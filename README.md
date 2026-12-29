@@ -65,23 +65,55 @@ streamlit run src\dashboard.py --server.address 127.0.0.1
 
 Pick a data mode, start/stop its streams, send data, see layer counts and alerts, run that mode's validation, and explain an alert with the LLM.
 
-### Three data modes (one UI selector)
+### Three data sources (one UI selector)
 
-The top of the dashboard has a selector with three modes. **Each mode is its own isolated pipeline** with
-its own Kafka topic (`lakehouse.synthetic`, `lakehouse.upload`, `lakehouse.live`), Delta tables,
-checkpoints, logs and alert thresholds under `<data dir>/modes/<mode>/`, so the sources never mix and each
-one is validated on its own. The sidebar's Start all / Stop all and the Layer counts, Alerts and Validation
-tabs all follow the selected mode.
+The top of the dashboard has a selector with three options. **Each pipeline is isolated**: its own Kafka topic,
+Delta tables, checkpoints, logs and alert thresholds under `<data dir>/modes/<name>/`, so sources never mix and
+each one is validated on its own. The sidebar's Start all / Stop all and the Layer counts, Alerts and Validation
+tabs all follow the selection.
 
-| Mode | Input | What the **Validation** tab proves |
-| ---- | ----- | ---------------------------------- |
+| Option | Input | What the **Validation** tab proves |
+| ------ | ----- | ---------------------------------- |
 | Synthetic data generator | `producer.py` with adjustable malformed/duplicate/late/spike rates | Exact reconciliation against the generator's manifest (events sent, malformed injected = quarantined, unique valid events = Silver rows) plus alert precision and recall against the injected spikes |
 | Upload my own file | CSV / JSON / JSONL, column mapping, `ingest.py` | The file is validated **before** sending (numeric amount, valid timestamps, duplicate mappings, 50% invalid-rows guard, row limit). Afterwards: every row arrived, the predicted invalid rows were quarantined exactly, every valid row reached Silver and Silver holds nothing you did not upload |
-| Real-time public feed | `live_wikimedia_producer.py` (Wikimedia EventStreams, no key) | Every event is a real Wikimedia event: `<wiki>:<number>` ids matching the wiki, valid wiki names, only edit/new events, no synthetic UUID ids, no future timestamps, recent data |
+| Real-time public feed | A dropdown of six live feeds, `live_feeds.py` | Medallion checks plus source-specific proof the data is genuine (below) |
 
-All modes also run the generic medallion checks on their own tables (schema, nulls, duplicates,
-Bronze -> Silver -> Gold reconciliation, alert rules with that mode's thresholds). CLI:
-`python src\validation.py --mode synthetic|upload|live`.
+**Real-time feeds** (all public, no API key; pick one in the dropdown, press Start all, then Start live feed):
+
+| Feed | Transport | Endpoint | `amount` (anomaly signal) |
+| ---- | --------- | -------- | ------------------------- |
+| Coinbase Crypto Trades | WebSocket push | `wss://ws-feed.exchange.coinbase.com` (`ticker`) | Trade notional in USD (`price x last_size`): whale trades spike |
+| Bluesky Live Posts | WebSocket push | `wss://jetstream2.us-east.bsky.network/subscribe` | Post length in characters |
+| Wikimedia Live Edits | SSE push | `https://stream.wikimedia.org/v2/stream/recentchange` | Byte-size change of the edit |
+| Live Flights (adsb.fi) | REST poll, 10 s | `https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{dist}` | Aircraft ground speed (knots) |
+| NYC Citi Bike Stations | REST poll, 60 s | `https://gbfs.citibikenyc.com/gbfs/en/station_status.json` | Bikes available at the station |
+| USGS Live Earthquakes | REST poll, 60 s | `https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{all_hour,all_day}.geojson` | Earthquake magnitude |
+
+Each feed has one optional setting in the UI (Coinbase products, Bluesky language, Wikimedia wiki, flight area as
+`lat,lon,radius`, earthquake window). CLI: `python src\live_feeds.py --source coinbase [--option BTC-USD] [--limit N]`.
+
+Things worth knowing, all found by running against the real feeds:
+
+- The endpoints in the original wish list were checked first. Bluesky's `jetstream.us-east.bsky.network/xrpc/...`
+  URL returns HTTP 400, so the bridge uses the documented `jetstream2.us-east.bsky.network/subscribe` hosts and
+  falls over to the other three. Citi Bike's feed has no region on `station_status`, so station metadata is joined
+  in (hourly) to group stations by dock capacity.
+- `amount` must be > 0 everywhere, so zero values are skipped and counted: stationary aircraft, stations with no
+  bikes, zero-size trades, non-positive earthquake magnitudes.
+- Each feed has its own alert profile in `src/config.py` (thresholds measured on live data) because "amount"
+  means USD, bytes, characters, knots, bikes or magnitude. Per-user "velocity" alerts are switched off where a
+  5-minute sum is meaningless (flights, bikes, quakes).
+- Poll sources emit one event per real-world observation with a stable id (flight position time, station report
+  time, quake id), so re-polling an unchanged value is deduplicated by Silver.
+- Bluesky post length is a weak anomaly signal (hard limit 300), and earthquakes are sparse (one every few
+  minutes): expect few or no alerts from those, which is correct rather than broken.
+- Live validation is per source (`validation.LIVE_RULES`): id format, ids consistent with the user/category
+  fields, valid event types and categories, plausible amount range, no synthetic UUID ids, no future timestamps,
+  and ingestion lag between the real event and Bronze.
+
+All pipelines also run the generic medallion checks on their own tables (schema, nulls, duplicates,
+Bronze -> Silver -> Gold reconciliation, alert rules with that pipeline's thresholds). CLI:
+`python src\validation.py --mode synthetic|upload|live_<source>`.
 
 Upload details: only `user_id` and `amount` are required. A missing `event_id` is a hash of the row
 (re-uploading a file creates no duplicates), a missing timestamp becomes the upload time, and missing
@@ -89,14 +121,7 @@ Upload details: only `user_id` and `amount` are required. A missing `event_id` i
 timestamp or no user are still sent and land in the quarantine table, never dropped silently.
 CLI: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
 
-Live details: `amount` = absolute page-size change in bytes, `category` = wiki, `user_id` = editor,
-`device_id` = bot/human, `event_id` = `<wiki>:<recentchange id>`. Canary, log, categorize and zero-byte
-events are skipped and counted. It reconnects with backoff and resumes via `Last-Event-ID`; replays are
-harmless because Silver dedups on `event_id`. Options: `--wiki enwiki`, `--since <ISO time>`, `--limit N`.
-Byte changes are much larger than the synthetic 5-120 amounts, so the live mode uses the `wikimedia`
-alert profile (`ALERT_PROFILE`; thresholds in `src/config.py`).
-
-Alert precision/recall needs the synthetic generator's ground truth and only applies to that mode.
+Alert precision/recall needs the synthetic generator's ground truth and only applies to the synthetic option.
 ### LLM (Gemini -> Ollama)
 
 `src/llm.py` tries Gemini first (`GEMINI_API_KEY`, optional `GEMINI_MODEL`). On a missing key,

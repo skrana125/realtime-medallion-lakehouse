@@ -1,6 +1,7 @@
 """Streamlit UI for the medallion pipeline. Start with: streamlit run src/dashboard.py
 
-Pick one of three data modes at the top. Each mode is a separate, isolated pipeline (own Kafka topic, Delta
+Pick one of three data sources at the top (synthetic, upload, or a real-time public feed chosen from a dropdown of
+six). Each one is a separate, isolated pipeline (own Kafka topic, Delta
 tables, checkpoints and logs) with its own validation, so the data sources never mix.
 """
 
@@ -101,13 +102,18 @@ def read_table(path: str):
 # ---------------------------------------------------------------- header + mode selector
 st.title("Real-Time Medallion Lakehouse")
 
-mode = st.radio(
-    "Choose your data source",
-    list(MODES),
-    format_func=lambda m: MODES[m]["label"],
-    horizontal=True,
-    key="mode",
-)
+group = st.radio("Choose your data source", list(config.GROUPS), format_func=config.GROUPS.get, horizontal=True)
+if group == "live":
+    live_keys = list(config.LIVE_SOURCES)
+    source = st.selectbox(
+        "Which real-time feed?",
+        live_keys,
+        format_func=lambda k: config.LIVE_SOURCES[k]["label"],
+        key="live_source",
+    )
+    mode = f"live_{source}"
+else:
+    mode = group
 cfg = MODES[mode]
 paths = config.table_paths(config.mode_dir(mode))
 alive = _alive_pids()
@@ -263,26 +269,41 @@ def render_upload() -> None:
 
 
 def render_live() -> None:
-    st.write(
-        "Streams **real, live Wikipedia/Wikimedia edits** (public, no API key). `amount` = absolute page-size "
-        "change in bytes, `category` = wiki (enwiki, dewiki, ...), `user_id` = editor, `device_id` = bot or human. "
-        "Mass deletions and bulk imports show up as anomalies. Nothing synthetic can enter this pipeline."
+    spec = config.LIVE_SOURCES[cfg["source"]]
+    st.markdown(
+        f"**{spec['label']}** is real public data, no API key.\n\n"
+        f"- **Feed:** {spec['transport']}\n"
+        f"- **Endpoint:** `{spec['endpoint']}`\n"
+        f"- **`amount` (the anomaly signal):** {spec['amount']}\n"
+        f"- **Other fields:** {spec['mapping']}\n\n"
+        "Nothing synthetic can enter this pipeline."
     )
-    wiki = st.text_input("Only this wiki (optional, e.g. enwiki)", "")
-    live_on = is_running("live", "feed", alive)
+    option_spec = spec["option"]
+    option = ""
+    if option_spec:
+        key = f"option_{cfg['source']}"
+        if "choices" in option_spec:
+            option = st.selectbox(option_spec["label"], option_spec["choices"], key=key)
+        else:
+            option = st.text_input(option_spec["label"], option_spec["default"], key=key)
+    live_on = is_running(mode, "feed", alive)
     st.write(f"**Live feed:** {'running' if live_on else 'stopped'}")
     b1, b2 = st.columns(2)
     if b1.button("Start live feed", type="primary", disabled=live_on):
-        start_process("live", "feed", "live_wikimedia_producer.py", ["--wiki", wiki] if wiki.strip() else None)
+        args = ["--source", cfg["source"], "--option", option.strip()]
+        start_process(mode, "feed", "live_feeds.py", args)
         st.rerun()
     if b2.button("Stop live feed", disabled=not live_on):
-        stop_process("live", "feed")
+        stop_process(mode, "feed")
         st.rerun()
-    st.caption("Also press **Start all** in the sidebar so Bronze, Silver and Gold process the feed.")
+    st.caption(
+        "Also press **Start all** in the sidebar so Bronze, Silver and Gold process the feed. Each source is its own "
+        "pipeline; switching the dropdown does not stop a feed that is already running."
+    )
 
 
 with tab_input:
-    {"synthetic": render_synthetic, "upload": render_upload, "live": render_live}[mode]()
+    {"synthetic": render_synthetic, "upload": render_upload, "live": render_live}[group]()
 
 # ---------------------------------------------------------------- layer counts
 with tab_data:
@@ -342,12 +363,13 @@ WHAT_IS_CHECKED = {
     "upload": "Medallion checks on this pipeline's tables, plus exact reconciliation against your uploaded files: "
     "every row arrived, invalid rows were quarantined (predicted count matches), every valid row reached Silver, "
     "and Silver contains nothing you did not upload.",
-    "live": "Medallion checks on this pipeline's tables, plus proof the data is real: every event_id is a Wikimedia "
-    "`<wiki>:<number>` id, wiki names are valid, only edit/new events, no synthetic ids, no future timestamps, "
-    "and the feed is recent.",
+    "live": "Medallion checks on this pipeline's tables, plus proof the data is genuine for the selected feed: "
+    "event ids match that source's format, ids agree with the user/category fields, event types and categories "
+    "are valid, amounts are in a plausible range, no synthetic ids, no future timestamps, and events were "
+    "ingested in near real time.",
 }
 with tab_validate:
-    st.write(WHAT_IS_CHECKED[mode])
+    st.write(WHAT_IS_CHECKED[group])
     st.caption("Wait until the streams have caught up before validating; lower counts than sent mean still in flight.")
     if st.button(f"Run validation for: {cfg['label']}", type="primary"):
         with st.spinner("Validating ..."):
@@ -382,7 +404,7 @@ with tab_validate:
 
 # ---------------------------------------------------------------- logs
 with tab_logs:
-    names = [*STREAM_SCRIPTS, *(["feed"] if mode == "live" else [])]
+    names = [*STREAM_SCRIPTS, *(["feed"] if group == "live" else [])]
     for name in names:
         st.subheader(name)
         st.code(tail(mode, name))
