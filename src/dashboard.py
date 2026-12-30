@@ -6,6 +6,7 @@ live health first (KPIs, charts, alerts) and keeps the controls for sending data
 """
 
 import json
+import os
 import subprocess
 from datetime import datetime, timezone
 
@@ -113,10 +114,46 @@ with st.sidebar:
         st.warning("Also running: " + ", ".join(others), icon=":material/memory:")
         st.caption("Each pipeline runs three Spark JVMs (about 1 GB each).")
 
-    with st.expander("LLM keys (optional)", icon=":material/key:"):
-        st.caption("Used only in this session. Without a Gemini key the app falls back to Ollama.")
-        st.session_state["gemini_key"] = st.text_input("GEMINI_API_KEY", type="password") or None
-        st.session_state["ollama_key"] = st.text_input("OLLAMA_API_KEY", type="password") or None
+    with st.expander("AI explanations", icon=":material/auto_awesome:"):
+        st.caption("Pick the model provider used to explain alerts. Keys stay in this browser session only.")
+        llm_keys: dict[str, str] = st.session_state.setdefault("llm_keys", {})
+        llm_models: dict[str, str] = st.session_state.setdefault("llm_models", {})
+        use = st.selectbox(
+            "Provider",
+            [llm.AUTO, *llm.PRIORITY],
+            format_func=lambda n: "Auto (first one with a key)" if n == llm.AUTO else llm.PROVIDERS[n].label,
+            key="llm_provider",
+        )
+        setup = (
+            use
+            if use != llm.AUTO
+            else st.selectbox(
+                "Set key for", llm.PRIORITY, format_func=lambda n: llm.PROVIDERS[n].label, key="llm_setup"
+            )
+        )
+        spec = llm.PROVIDERS[setup]
+        llm_keys[setup] = st.text_input(
+            spec.key_env,
+            value=llm_keys.get(setup, ""),
+            type="password",
+            key=f"llm_key_{setup}",
+            help="Ollama needs no key when it runs locally." if setup == "ollama" else None,
+        )
+        llm_models[setup] = st.text_input(
+            "Model (optional)",
+            value=llm_models.get(setup, ""),
+            placeholder=os.environ.get(spec.model_env) or spec.default_model.split(",")[0],
+            key=f"llm_model_{setup}",
+        )
+        ready = [llm.PROVIDERS[n].label for n in llm.PRIORITY if llm.has_key(n, llm_keys)]
+        st.caption("Keys set: " + (", ".join(ready) if ready else "none"))
+        if st.button("Test connection", icon=":material/network_check:", width="stretch"):
+            with st.spinner(f"Asking {spec.label} ..."):
+                ok, detail = llm.check_provider(setup, llm_keys.get(setup) or None, llm_models.get(setup) or None)
+            if ok:
+                st.success(f"{spec.label} works: {detail}", icon=":material/check_circle:")
+            else:
+                st.error(f"{spec.label}: {detail}", icon=":material/error:")
 
     with st.expander("Advanced", icon=":material/tune:"):
         st.caption("Kafka")
@@ -478,13 +515,22 @@ with tab_alerts:
             for r in shown_records[:100]
         ]
         pick = st.selectbox("Alert", range(len(labels)), format_func=labels.__getitem__, key="explain_pick")
-        if st.button("Explain with LLM (Gemini, fallback Ollama)", icon=":material/auto_awesome:"):
+        chosen = st.session_state.get("llm_provider", llm.AUTO)
+        who = "auto" if chosen == llm.AUTO else llm.PROVIDERS[chosen].label
+        if st.button(f"Explain with AI ({who})", icon=":material/auto_awesome:"):
             alert = json.loads(json.dumps(shown_records[pick], default=str))
-            with st.spinner("Asking the LLM ..."):
-                text, provider = llm.explain_alert(
-                    alert, st.session_state.get("gemini_key"), st.session_state.get("ollama_key")
+            with st.spinner("Asking the model ..."):
+                text, answered_by = llm.explain_alert(
+                    alert,
+                    provider=chosen,
+                    keys=st.session_state.get("llm_keys"),
+                    models=st.session_state.get("llm_models"),
                 )
-            st.caption(f"Answered by: **{provider}**")
+            st.caption(
+                "Answered by: **"
+                + (llm.PROVIDERS[answered_by].label if answered_by in llm.PROVIDERS else "rule-based summary")
+                + "**"
+            )
             st.write(text)
 
 

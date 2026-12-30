@@ -13,6 +13,23 @@ from pyspark.sql.types import DoubleType, StringType, StructField, StructType
 
 # Paths and runtime settings are overridable via environment variables
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path: Path) -> None:
+    """Read KEY=VALUE lines from .env without overriding variables that are already set."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        value = value.strip().strip("\"'")
+        if value:
+            os.environ.setdefault(name.strip(), value)
+
+
+_load_dotenv(BASE_DIR / ".env")
 DATA_DIR = Path(os.environ.get("LAKEHOUSE_DATA_DIR", BASE_DIR / "lakehouse_data"))
 CHECKPOINT_DIR = DATA_DIR / "_checkpoints"
 # v2 = stateless silver/gold designs; older stateful checkpoints are not compatible

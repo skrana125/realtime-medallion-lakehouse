@@ -7,6 +7,7 @@ memory. Everything here is a pure function of table contents or file timestamps,
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -49,6 +50,16 @@ class Kpis:
     notes: list[str] = field(default_factory=list)
 
 
+# delta-rs crashes the whole process (access violation in DeltaTable.__init__) when it is called from Streamlit script
+# threads, which are created and destroyed on every rerun. Every call into it therefore runs on one long-lived worker
+# thread; the calls are short, so waiting for it is barely noticeable.
+_DELTA_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="delta-rs")
+
+
+def _on_delta_thread(fn):
+    return _DELTA_WORKER.submit(fn).result()
+
+
 def table_exists(path: str) -> bool:
     return (Path(path) / "_delta_log").exists()
 
@@ -73,7 +84,7 @@ def read_table(path: str, columns: list[str] | None = None, tail_rows: int | Non
     from deltalake import DeltaTable
 
     try:
-        table = DeltaTable(path).to_pyarrow_dataset().to_table(columns=columns)
+        table = _on_delta_thread(lambda: DeltaTable(path).to_pyarrow_dataset().to_table(columns=columns))
     except Exception:  # a commit landing while we read; the next refresh will succeed
         return None
     if tail_rows is not None and table.num_rows > tail_rows:
@@ -88,7 +99,7 @@ def count_rows(path: str) -> int | None:
     from deltalake import DeltaTable
 
     try:
-        actions = pa.table(DeltaTable(path).get_add_actions(flatten=True))
+        actions = _on_delta_thread(lambda: pa.table(DeltaTable(path).get_add_actions(flatten=True)))
         if actions.num_rows == 0:
             return 0
         return int(pc.sum(actions.column("num_records")).as_py() or 0)
@@ -139,7 +150,7 @@ def newest_timestamp(path: str, column: str = "ingest_ts"):
     from deltalake import DeltaTable
 
     try:
-        actions = pa.table(DeltaTable(path).get_add_actions(flatten=True))
+        actions = _on_delta_thread(lambda: pa.table(DeltaTable(path).get_add_actions(flatten=True)))
         if actions.num_rows == 0:
             return None
         return pc.max(actions.column(f"max.{column}")).as_py()
@@ -156,10 +167,13 @@ def read_recent(path: str, columns: list[str], minutes: int, ts_column: str = "i
     import pyarrow.dataset as ds
     from deltalake import DeltaTable
 
-    try:
+    def scan() -> pa.Table:
         dataset = DeltaTable(path).to_pyarrow_dataset()
         cutoff = pa.scalar(newest - timedelta(minutes=minutes), type=dataset.schema.field(ts_column).type)
         return dataset.to_table(columns=columns, filter=ds.field(ts_column) >= cutoff)
+
+    try:
+        return _on_delta_thread(scan)
     except Exception:
         return None
 

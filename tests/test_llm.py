@@ -1,3 +1,4 @@
+import os
 import urllib.error
 
 import llm
@@ -55,3 +56,155 @@ def test_gemini_tries_next_model_when_first_fails(monkeypatch):
     monkeypatch.setattr(llm, "_gemini_once", fake_once)
     assert llm.call_gemini("p", "key") == "ok from m2"
     assert calls == ["m1", "m2"]
+
+
+# ---------------------------------------------------------------------------------------- multiple providers
+KEY_VARS = [p.key_env for p in llm.PROVIDERS.values()]
+
+
+def _clean_env(monkeypatch):
+    for var in [*KEY_VARS, "LLM_PROVIDER", "OPENAI_BASE_URL", "OPENAI_MODEL", "ANTHROPIC_MODEL", "GEMINI_MODELS"]:
+        monkeypatch.delenv(var, raising=False)
+    llm._LAST_GOOD.clear()
+
+
+def test_auto_skips_providers_without_a_key_and_uses_the_first_that_has_one(monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setattr(llm, "call_anthropic", lambda p, k=None, **kw: f"claude {k}")
+    monkeypatch.setattr(llm, "call_ollama", lambda p, k=None, **kw: "ollama")
+    text, who = llm.explain_alert(_alert(), keys={"anthropic": "sk-ant-x"})
+    assert (text, who) == ("claude sk-ant-x", "anthropic")
+
+
+def test_named_provider_is_the_only_one_tried(monkeypatch):
+    _clean_env(monkeypatch)
+    calls = []
+    monkeypatch.setattr(llm, "call_gemini", lambda p, k=None, **kw: calls.append("gemini") or "g")
+    monkeypatch.setattr(llm, "call_ollama", lambda p, k=None, **kw: calls.append("ollama") or "o")
+    assert llm.explain_alert(_alert(), provider="ollama") == ("o", "ollama")
+    assert calls == ["ollama"]
+
+
+def test_named_provider_without_key_explains_what_to_add(monkeypatch):
+    _clean_env(monkeypatch)
+    text, who = llm.explain_alert(_alert(), provider="openai")
+    assert who == "none"
+    assert "OpenAI" in text and "OPENAI_API_KEY" in text
+
+
+def test_failure_message_names_each_provider_that_failed(monkeypatch):
+    _clean_env(monkeypatch)
+
+    def refuse(*a, **k):
+        raise llm.LLMUnavailable("HTTP 401: bad key")
+
+    monkeypatch.setattr(llm, "call_openai_compatible", refuse)
+    text, who = llm.explain_alert(_alert(), keys={"openai": "bad"})
+    assert who == "none" and "OpenAI: HTTP 401: bad key" in text
+
+
+def test_env_provider_choice_is_respected(monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setattr(llm, "call_ollama", lambda p, k=None, **kw: "local")
+    assert llm.explain_alert(_alert(), keys={"gemini": "ignored"}) == ("local", "ollama")
+
+
+def test_openai_compatible_request_shape_and_per_provider_base_url(monkeypatch):
+    _clean_env(monkeypatch)
+    seen = {}
+
+    def fake_post(url, body, headers, timeout):
+        seen.update(url=url, body=body, headers=headers)
+        return {"choices": [{"message": {"content": " groq answer "}}]}
+
+    monkeypatch.setattr(llm, "_post", fake_post)
+    assert llm.call_openai_compatible("groq", "why?", "gk") == "groq answer"
+    assert seen["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    assert seen["headers"] == {"Authorization": "Bearer gk"}
+    assert seen["body"] == {"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": "why?"}]}
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:1234/v1/")
+    monkeypatch.setenv("OPENAI_MODEL", "my-local-model")
+    llm.call_openai_compatible("openai", "why?", "k")
+    assert seen["url"] == "http://localhost:1234/v1/chat/completions"
+    assert seen["body"]["model"] == "my-local-model"
+
+
+def test_anthropic_request_shape_and_text_blocks(monkeypatch):
+    _clean_env(monkeypatch)
+    seen = {}
+
+    def fake_post(url, body, headers, timeout):
+        seen.update(url=url, body=body, headers=headers)
+        return {
+            "content": [{"type": "text", "text": "Hello "}, {"type": "tool_use"}, {"type": "text", "text": "there"}]
+        }
+
+    monkeypatch.setattr(llm, "_post", fake_post)
+    assert llm.call_anthropic("why?", "sk-ant") == "Hello there"
+    assert seen["url"] == "https://api.anthropic.com/v1/messages"
+    assert seen["headers"] == {"x-api-key": "sk-ant", "anthropic-version": "2023-06-01"}
+    assert seen["body"]["messages"] == [{"role": "user", "content": "why?"}] and seen["body"]["max_tokens"] > 0
+
+
+def test_empty_answers_count_as_failures(monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setattr(llm, "_post", lambda *a, **k: {"choices": [{"message": {"content": "  "}}]})
+    try:
+        llm.call_openai_compatible("openai", "p", "k")
+    except llm.LLMUnavailable as exc:
+        assert "empty" in str(exc)
+    else:
+        raise AssertionError("expected LLMUnavailable")
+
+
+def test_model_that_worked_is_tried_first_next_time(monkeypatch):
+    _clean_env(monkeypatch)
+    tried = []
+
+    def fake_once(prompt, key, model, timeout):
+        tried.append(model)
+        if model != "m3":
+            raise llm.LLMUnavailable("quota")
+        return "ok"
+
+    monkeypatch.setenv("GEMINI_MODELS", "m1,m2,m3")
+    monkeypatch.setattr(llm, "_gemini_once", fake_once)
+    llm.call_gemini("p", "k")
+    tried.clear()
+    llm.call_gemini("p", "k")
+    assert tried == ["m3"]
+
+
+def test_check_provider_reports_the_providers_own_error(monkeypatch):
+    _clean_env(monkeypatch)
+    ok, msg = llm.check_provider("openai")
+    assert not ok and "OPENAI_API_KEY" in msg
+    monkeypatch.setattr(llm, "_post", lambda *a, **k: {"choices": [{"message": {"content": "OK"}}]})
+    assert llm.check_provider("groq", "k") == (True, "OK")
+    assert llm.check_provider("nope")[0] is False
+
+
+def test_has_key_looks_at_session_keys_and_environment(monkeypatch):
+    _clean_env(monkeypatch)
+    assert not llm.has_key("mistral")
+    assert llm.has_key("mistral", {"mistral": "x"})
+    monkeypatch.setenv("MISTRAL_API_KEY", "y")
+    assert llm.has_key("mistral")
+
+
+def test_dotenv_loader_fills_missing_values_only(tmp_path, monkeypatch):
+    import config
+
+    env = tmp_path / ".env"
+    env.write_text('# comment\nFOO_A=1\nFOO_B="two"\nFOO_C=\nFOO_D=keep-me\n', encoding="utf-8")
+    monkeypatch.delenv("FOO_A", raising=False)
+    monkeypatch.delenv("FOO_B", raising=False)
+    monkeypatch.delenv("FOO_C", raising=False)
+    monkeypatch.setenv("FOO_D", "already-set")
+    config._load_dotenv(env)
+    assert (os.environ["FOO_A"], os.environ["FOO_B"], os.environ["FOO_D"]) == ("1", "two", "already-set")
+    assert "FOO_C" not in os.environ
+    for name in ("FOO_A", "FOO_B"):
+        monkeypatch.delenv(name, raising=False)

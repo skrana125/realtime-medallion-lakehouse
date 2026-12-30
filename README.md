@@ -2,7 +2,7 @@
 
 Kafka (KRaft, 4.4.0) -> PySpark Structured Streaming -> Delta Lake (Bronze -> Silver -> Gold)
 with Liquid Clustering, rolling-window anomaly detection, a Streamlit test UI and an LLM
-explainer (Gemini first, automatic fallback to Ollama).
+explainer (choose Gemini, OpenAI, Anthropic, Groq, OpenRouter, Mistral or Ollama, or let it pick automatically).
 
 ## Stack
 
@@ -29,7 +29,7 @@ flowchart LR
     M[maintenance.py<br/>OPTIMIZE + VACUUM] -.scheduled.-> SE
     M -.-> GM
     EV[evaluate_alerts.py<br/>precision / recall] -.-> GA
-    GA --> L[llm.py<br/>Gemini -> Ollama -> rule-based]
+    GA --> L[llm.py<br/>any provider -> rule-based]
     QC[quality_checks.py] -.-> BE
     QC -.-> SE
     QC -.-> GA
@@ -122,13 +122,22 @@ timestamp or no user are still sent and land in the quarantine table, never drop
 CLI: `python src\ingest.py --file data.csv [--map amount=total] [--dry-run]`.
 
 Alert precision/recall needs the synthetic generator's ground truth and only applies to the synthetic option.
-### LLM (Gemini -> Ollama)
+### AI explanations (choose a provider)
 
-`src/llm.py` tries Gemini first (`GEMINI_API_KEY`, optional `GEMINI_MODEL`). On a missing key,
-error, timeout or empty/blocked answer it automatically falls back to Ollama
-(`OLLAMA_HOST`, default `http://localhost:11434`; `OLLAMA_MODEL`, default `llama3.2`).
-If both fail it returns a rule-based summary, so the pipeline never depends on an LLM.
-Keys come from the environment (or the UI password box); nothing is stored.
+`src/llm.py` explains an alert with the provider you pick in the sidebar (**AI explanations**):
+Gemini, OpenAI, Anthropic (Claude), Groq, OpenRouter, Mistral, or Ollama (local or cloud).
+Groq, OpenRouter and Mistral use the OpenAI-compatible API; set `OPENAI_BASE_URL` to point the OpenAI option
+at any other compatible server (LM Studio, vLLM, Azure, ...).
+
+- **Auto** (default) tries each provider that has a key, in the order above, and ends with Ollama.
+- Naming one provider uses only that one, so you always know who answered ("Answered by: ...").
+- **Test connection** sends one tiny request and shows the provider's own error (bad key, quota, wrong model).
+- If nothing answers you still get a rule-based summary that says what to fix, so the pipeline never depends on an LLM.
+
+Keys come from the environment, a `.env` file (git-ignored, copy `.env.example`), or the sidebar password box
+(kept only in that browser session). Optional model overrides: `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `GROQ_MODEL`,
+`OPENROUTER_MODEL`, `MISTRAL_MODEL`, `GEMINI_MODELS` (comma separated, tried in order, the last one that worked
+is tried first next time) and `OLLAMA_MODEL`/`OLLAMA_HOST`. `LLM_PROVIDER` sets the default choice.
 
 ### Config via environment
 
@@ -218,8 +227,8 @@ Honest caveats:
 ## Known limits
 
 - Alerts are upserted and never retracted if a later event changes a baseline.
-- The Gemini path has been called with a real key; the Ollama path has not been exercised against a
-  real Ollama server (not installed here). Both are unit-tested with mocks.
+- Only the Gemini path has been called with a real key. OpenAI, Anthropic, Groq, OpenRouter and Mistral are covered by request-shape unit tests and bad-key error checks, and Ollama has not been exercised against a
+  real Ollama server (not installed here).
 - Single-node, local Spark; no schema registry, auth or Kafka replication.
 
 
