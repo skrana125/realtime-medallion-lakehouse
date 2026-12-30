@@ -93,7 +93,51 @@ def _post(url: str, body: dict, headers: dict, timeout: float) -> dict:
         raise LLMUnavailable(f"HTTP {exc.code}: {_error_text(exc.read().decode(errors='replace'))}") from exc
 
 
+def _get(url: str, headers: dict, timeout: float) -> dict:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise LLMUnavailable(f"HTTP {exc.code}: {_error_text(exc.read().decode(errors='replace'))}") from exc
+
+
 _CAUGHT = (LLMUnavailable, urllib.error.URLError, TimeoutError, OSError, ValueError)
+
+# Shown when the live list cannot be fetched (no key yet, offline, or the provider refused).
+SUGGESTED_MODELS: dict[str, list[str]] = {
+    "gemini": DEFAULT_GEMINI_MODELS.split(","),
+    "openai": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+    "anthropic": ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5"],
+    "groq": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "openai/gpt-oss-120b"],
+    "openrouter": [
+        "openai/gpt-4o-mini",
+        "anthropic/claude-haiku-4.5",
+        "google/gemini-2.5-flash",
+        "meta-llama/llama-3.3-70b-instruct",
+    ],
+    "mistral": ["mistral-small-latest", "mistral-medium-latest", "mistral-large-latest", "open-mistral-nemo"],
+    "ollama": ["llama3.2", "qwen2.5", "mistral", "gpt-oss:20b"],
+}
+_NOT_FOR_TEXT = (
+    "embed",
+    "whisper",
+    "tts",
+    "moderation",
+    "dall-e",
+    "transcribe",
+    "image",
+    "audio",
+    "realtime",
+    "computer-use",
+    "deep-research",
+    "antigravity",
+    "nano-banana",
+    "lyria",
+    "veo",
+    "imagen",
+    "learnlm",
+)
 
 
 def _try_models(provider: str, models: str, call) -> str:
@@ -211,6 +255,51 @@ def call_ollama(prompt: str, api_key: str | None = None, timeout: float = 60, mo
     if not text:
         raise LLMUnavailable("Ollama returned empty text")
     return text
+
+
+def _fetch_models(name: str, key: str | None, timeout: float) -> list[str]:
+    spec = PROVIDERS[name]
+    if spec.kind == "gemini":
+        found = []
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        for m in _get(url, {"x-goog-api-key": key}, timeout).get("models", []):
+            if "generateContent" in m.get("supportedGenerationMethods", []):
+                found.append(str(m["name"]).removeprefix("models/"))
+        return [m for m in found if not any(word in m.lower() for word in _NOT_FOR_TEXT)]
+    if spec.kind == "anthropic":
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        return [m["id"] for m in _get(f"{ANTHROPIC_URL.rsplit('/', 1)[0]}/models?limit=1000", headers, timeout)["data"]]
+    if spec.kind == "ollama":
+        if key:
+            host, headers = (
+                os.environ.get("OLLAMA_HOST", "https://ollama.com").rstrip("/"),
+                {"Authorization": f"Bearer {key}"},
+            )
+        else:
+            host, headers = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/"), {}
+        return [m["name"] for m in _get(f"{host}/api/tags", headers, timeout).get("models", [])]
+    base = (os.environ.get(spec.base_url_env) if spec.base_url_env else "") or spec.base_url
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    ids = [m["id"] for m in _get(f"{base.rstrip('/')}/models", headers, timeout)["data"]]
+    return [i for i in ids if not any(word in i.lower() for word in _NOT_FOR_TEXT)]
+
+
+def list_models(name: str, key: str | None = None, timeout: float = 10) -> tuple[list[str], str]:
+    """Models this provider offers, as (models, note). The note is empty for a live list and otherwise says why the
+    short built-in list of common models is shown instead."""
+    spec = PROVIDERS[name]
+    suggested = SUGGESTED_MODELS[name]
+    key = key or os.environ.get(spec.key_env)
+    needs_key = name not in ("ollama", "openrouter")
+    if needs_key and not key:
+        return suggested, f"Add your {spec.label} key to load its full model list; showing common models."
+    try:
+        found = sorted(set(_fetch_models(name, key, timeout)))
+    except (*_CAUGHT, KeyError, TypeError) as exc:
+        return suggested, f"Could not load the live {spec.label} list ({str(exc)[:120]}); showing common models."
+    if not found:
+        return suggested, f"{spec.label} returned no models; showing common ones."
+    return found, ""
 
 
 def _call(name: str, prompt: str, key: str | None, model: str | None) -> str:

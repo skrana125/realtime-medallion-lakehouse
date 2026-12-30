@@ -26,6 +26,16 @@ REFRESH = "5s"
 st.set_page_config(page_title="Medallion lakehouse", page_icon=":material/stacked_bar_chart:", layout="wide")
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def cached_models(provider: str, key: str | None) -> tuple[list[str], str]:
+    """The provider's model list, cached for ten minutes so reruns do not call its API every time."""
+    return llm.list_models(provider, key)
+
+
+DEFAULT_MODEL = "__default__"
+CUSTOM_MODEL = "__custom__"
+
+
 @st.cache_resource(show_spinner="Starting Spark session for validation ...")
 def get_spark():
     import config
@@ -139,12 +149,32 @@ with st.sidebar:
             key=f"llm_key_{setup}",
             help="Ollama needs no key when it runs locally." if setup == "ollama" else None,
         )
-        llm_models[setup] = st.text_input(
-            "Model (optional)",
-            value=llm_models.get(setup, ""),
-            placeholder=os.environ.get(spec.model_env) or spec.default_model.split(",")[0],
-            key=f"llm_model_{setup}",
+        models, models_note = cached_models(setup, llm_keys.get(setup) or None)
+        default_label = (
+            "Provider default (" + (os.environ.get(spec.model_env) or spec.default_model).split(",")[0] + ")"
         )
+        saved = llm_models.get(setup, "")
+        choices = [DEFAULT_MODEL, *models, CUSTOM_MODEL]
+        if saved and saved not in models:
+            choices.insert(1, saved)
+        picked = st.selectbox(
+            "Model",
+            choices,
+            index=choices.index(saved) if saved in choices else 0,
+            format_func=lambda m: (
+                default_label if m == DEFAULT_MODEL else "Custom model name ..." if m == CUSTOM_MODEL else m
+            ),
+            key=f"llm_model_{setup}",
+            help="Models come from the provider itself once its key is set. Pick the custom entry to type any name.",
+        )
+        if picked == CUSTOM_MODEL:
+            picked = st.text_input("Custom model name", value=saved, key=f"llm_custom_{setup}").strip()
+        llm_models[setup] = "" if picked == DEFAULT_MODEL else picked
+        if models_note:
+            st.caption(models_note)
+        if st.button("Reload model list", icon=":material/refresh:", width="stretch"):
+            cached_models.clear()
+            st.rerun()
         ready = [llm.PROVIDERS[n].label for n in llm.PRIORITY if llm.has_key(n, llm_keys)]
         st.caption("Keys set: " + (", ".join(ready) if ready else "none"))
         if st.button("Test connection", icon=":material/network_check:", width="stretch"):

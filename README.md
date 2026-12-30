@@ -131,6 +131,9 @@ at any other compatible server (LM Studio, vLLM, Azure, ...).
 
 - **Auto** (default) tries each provider that has a key, in the order above, and ends with Ollama.
 - Naming one provider uses only that one, so you always know who answered ("Answered by: ...").
+- Each provider has a **Model** menu. Once its key is set the list is loaded from the provider itself (only text
+  models; cached for ten minutes, **Reload model list** refreshes it). Without a key you see a short list of common
+  models, "Provider default" keeps the built-in choice, and "Custom model name ..." accepts any name.
 - **Test connection** sends one tiny request and shows the provider's own error (bad key, quota, wrong model).
 - If nothing answers you still get a rule-based summary that says what to fix, so the pipeline never depends on an LLM.
 

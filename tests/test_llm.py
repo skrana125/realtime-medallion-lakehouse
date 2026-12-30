@@ -208,3 +208,60 @@ def test_dotenv_loader_fills_missing_values_only(tmp_path, monkeypatch):
     assert "FOO_C" not in os.environ
     for name in ("FOO_A", "FOO_B"):
         monkeypatch.delenv(name, raising=False)
+
+
+# ---------------------------------------------------------------------------------------------- model lists
+def test_list_models_without_a_key_shows_common_models_and_says_why(monkeypatch):
+    _clean_env(monkeypatch)
+    models, note = llm.list_models("openai")
+    assert models == llm.SUGGESTED_MODELS["openai"]
+    assert "OpenAI key" in note
+
+
+def test_gemini_list_keeps_only_text_generation_models(monkeypatch):
+    _clean_env(monkeypatch)
+    payload = {
+        "models": [
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
+        ]
+    }
+    seen = {}
+    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: seen.update(h=headers) or payload)
+    models, note = llm.list_models("gemini", "k")
+    assert models == ["gemini-2.5-flash", "gemini-3.1-pro-preview"] and note == ""
+    assert seen["h"] == {"x-goog-api-key": "k"}
+
+
+def test_openai_compatible_list_drops_embedding_and_audio_models(monkeypatch):
+    _clean_env(monkeypatch)
+    data = {"data": [{"id": "gpt-4o"}, {"id": "text-embedding-3-small"}, {"id": "whisper-1"}, {"id": "gpt-4o-mini"}]}
+    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: data)
+    assert llm.list_models("openai", "k")[0] == ["gpt-4o", "gpt-4o-mini"]
+
+
+def test_anthropic_and_ollama_lists_use_their_own_endpoints(monkeypatch):
+    _clean_env(monkeypatch)
+    urls = []
+
+    def fake_get(url, headers, timeout):
+        urls.append(url)
+        return {"data": [{"id": "claude-x"}]} if "anthropic" in url else {"models": [{"name": "llama3.2:latest"}]}
+
+    monkeypatch.setattr(llm, "_get", fake_get)
+    assert llm.list_models("anthropic", "k")[0] == ["claude-x"]
+    assert llm.list_models("ollama")[0] == ["llama3.2:latest"]
+    assert urls[0].startswith("https://api.anthropic.com/v1/models") and urls[1] == "http://localhost:11434/api/tags"
+
+
+def test_failed_list_falls_back_to_common_models_with_the_reason(monkeypatch):
+    _clean_env(monkeypatch)
+
+    def refuse(*a, **k):
+        raise llm.LLMUnavailable("HTTP 401: bad key")
+
+    monkeypatch.setattr(llm, "_get", refuse)
+    models, note = llm.list_models("groq", "bad")
+    assert models == llm.SUGGESTED_MODELS["groq"] and "HTTP 401" in note
