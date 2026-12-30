@@ -7,7 +7,8 @@ dependencies = [
     "pyspark==4.3.0",
     "delta-spark==4.5.0",
     "kafka-python>=2.0.2,<3",
-    "streamlit>=1.57",
+    "streamlit>=1.69",
+    "deltalake>=1.7",
     "pandas",
 ]
 

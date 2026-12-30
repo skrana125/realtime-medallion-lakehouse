@@ -86,6 +86,7 @@ def profile_thresholds(profile: str) -> dict[str, float]:
 LIVE_SOURCES = {
     "coinbase": {
         "label": "Coinbase Crypto Trades",
+        "unit": "USD",
         "profile": "coinbase",
         "transport": "Push WebSocket (sub-second on matched trades)",
         "endpoint": "wss://ws-feed.exchange.coinbase.com (ticker channel)",
@@ -98,6 +99,7 @@ LIVE_SOURCES = {
     },
     "bluesky": {
         "label": "Bluesky Live Posts",
+        "unit": "chars",
         "profile": "bluesky",
         "transport": "Push WebSocket (continuous firehose, ~20 posts/s)",
         "endpoint": "wss://jetstream2.us-east.bsky.network/subscribe (collection app.bsky.feed.post)",
@@ -108,6 +110,7 @@ LIVE_SOURCES = {
     },
     "wikimedia": {
         "label": "Wikimedia Live Edits",
+        "unit": "bytes",
         "profile": "wikimedia",
         "transport": "Push SSE (about 40 changes/s, about 40% are edits)",
         "endpoint": "https://stream.wikimedia.org/v2/stream/recentchange",
@@ -117,6 +120,7 @@ LIVE_SOURCES = {
     },
     "flights": {
         "label": "Live Flights (adsb.fi)",
+        "unit": "kn",
         "profile": "flights",
         "transport": "REST poll (every 10 s; adsb.fi allows about 1 request/s)",
         "endpoint": "https://opendata.adsb.fi/api/v3/lat/{lat}/lon/{lon}/dist/{dist}",
@@ -126,6 +130,7 @@ LIVE_SOURCES = {
     },
     "citibike": {
         "label": "NYC Citi Bike Stations",
+        "unit": "bikes",
         "profile": "citibike",
         "transport": "REST poll (every 60 s, the feed's TTL)",
         "endpoint": "https://gbfs.citibikenyc.com/gbfs/en/station_status.json",
@@ -135,6 +140,7 @@ LIVE_SOURCES = {
     },
     "earthquakes": {
         "label": "USGS Live Earthquakes",
+        "unit": "mag",
         "profile": "earthquakes",
         "transport": "REST poll (every 60 s; the feed updates every minute)",
         "endpoint": "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/{window}.geojson",
@@ -154,6 +160,7 @@ MODES = {
     "synthetic": {
         "label": "Synthetic data generator",
         "group": "synthetic",
+        "unit": "",
         "topic": f"{TOPIC_PREFIX}.synthetic",
         "profile": "synthetic",
         "blurb": "Generated transactions with deliberately injected faults (malformed, duplicate, late, spikes). "
@@ -162,6 +169,7 @@ MODES = {
     "upload": {
         "label": "Upload my own file",
         "group": "upload",
+        "unit": "",
         "topic": f"{TOPIC_PREFIX}.upload",
         "profile": "synthetic",
         "blurb": "Your CSV / JSON / JSONL file. Validated before anything is sent (columns, types, "
@@ -173,6 +181,7 @@ for _key, _spec in LIVE_SOURCES.items():
         "label": _spec["label"],
         "group": "live",
         "source": _key,
+        "unit": _spec["unit"],
         "topic": f"{TOPIC_PREFIX}.live.{_key}",
         "profile": _spec["profile"],
         "blurb": f"Real public data: {_spec['label']}. Only real events from this feed can reach this pipeline, "
