@@ -218,7 +218,7 @@ def test_list_models_without_a_key_shows_common_models_and_says_why(monkeypatch)
     assert "OpenAI key" in note
 
 
-def test_gemini_list_keeps_only_text_generation_models(monkeypatch):
+def test_gemini_list_keeps_only_gemini_3_and_later_text_models(monkeypatch):
     _clean_env(monkeypatch)
     payload = {
         "models": [
@@ -226,20 +226,77 @@ def test_gemini_list_keeps_only_text_generation_models(monkeypatch):
             {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
             {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-3.1-pro-preview", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-hydrogen", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-helium", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemma-4-31b-it", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3-pro-image", "supportedGenerationMethods": ["generateContent"]},
         ]
     }
     seen = {}
     monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: seen.update(h=headers) or payload)
     models, note = llm.list_models("gemini", "k")
-    assert models == ["gemini-2.5-flash", "gemini-3.1-pro-preview"] and note == ""
+    assert models == ["gemini-3.1-pro-preview", "gemini-4-hydrogen", "gemini-flash-latest", "gemini-helium"]
+    assert note == ""
     assert seen["h"] == {"x-goog-api-key": "k"}
 
 
-def test_openai_compatible_list_drops_embedding_and_audio_models(monkeypatch):
+def test_openai_list_is_gpt_5_and_later_on_chat_completions(monkeypatch):
     _clean_env(monkeypatch)
-    data = {"data": [{"id": "gpt-4o"}, {"id": "text-embedding-3-small"}, {"id": "whisper-1"}, {"id": "gpt-4o-mini"}]}
-    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: data)
-    assert llm.list_models("openai", "k")[0] == ["gpt-4o", "gpt-4o-mini"]
+    ids = [
+        "gpt-6.3-astra",
+        "gpt-6-luna",
+        "gpt-5.5",
+        "gpt-5.4-mini",
+        "gpt-5.6-sol",
+        "gpt-5.5-pro",
+        "gpt-5.2-codex",
+        "gpt-6.2-cyber",
+        "gpt-oss-120b",
+        "chat-latest",
+        "gpt-5.5-2026-04-23",
+        "gpt-4o",
+        "gpt-4.1",
+        "o4-mini",
+        "text-embedding-3-large",
+        "whisper-1",
+        "gpt-realtime-2.1",
+        "gpt-image-2.5-flare",
+    ]
+    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: {"data": [{"id": i} for i in ids]})
+    assert llm.list_models("openai", "k")[0] == [
+        "gpt-5.4-mini",
+        "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-6-luna",
+        "gpt-6.3-astra",
+    ]
+
+
+def test_other_openai_compatible_servers_are_not_filtered_by_model_family(monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:1234/v1")
+    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: {"data": [{"id": "qwen2.5"}, {"id": "gpt-4o"}]})
+    assert llm.list_models("openai", "k")[0] == ["gpt-4o", "qwen2.5"]
+    monkeypatch.delenv("OPENAI_BASE_URL")
+    monkeypatch.setattr(llm, "_get", lambda url, headers, timeout: {"data": [{"id": "whisper-1"}, {"id": "llama-3"}]})
+    assert llm.list_models("groq", "k")[0] == ["llama-3"]
+
+
+def test_built_in_lists_cover_the_requested_families():
+    openai = llm.SUGGESTED_MODELS["openai"]
+    assert all(m.startswith("gpt-5") or m.startswith("gpt-6") for m in openai)
+    assert not any(any(w in m for w in ("-pro", "cyber", "codex", "oss")) for m in openai)
+    assert {"gpt-6.3-astra", "gpt-5.5", "gpt-5.4-mini"} <= set(openai)
+    claude = llm.SUGGESTED_MODELS["anthropic"]
+    assert {"claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-haiku-4-5"} <= set(
+        claude
+    )
+    assert len(claude) == len(set(claude)) == 19
+    gemini = llm.SUGGESTED_MODELS["gemini"]
+    assert gemini and all(not m.startswith(("gemini-2", "gemini-1")) for m in gemini)
+    assert llm.PROVIDERS["openai"].default_model.split(",")[0] in openai
+    assert llm.PROVIDERS["anthropic"].default_model.split(",")[0] in claude
 
 
 def test_anthropic_and_ollama_lists_use_their_own_endpoints(monkeypatch):

@@ -7,6 +7,7 @@ uses only that one. If nothing answers, a rule-based summary is returned, so the
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -42,12 +43,12 @@ PROVIDERS: dict[str, Provider] = {
         "openai",
         "OPENAI_API_KEY",
         "OPENAI_MODEL",
-        "gpt-4o-mini",
+        "gpt-6-luna,gpt-5.6-luna,gpt-5.4-mini",
         "https://api.openai.com/v1",
         "OPENAI_BASE_URL",
     ),
     "anthropic": Provider(
-        "Anthropic (Claude)", "anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "claude-haiku-4-5"
+        "Anthropic (Claude)", "anthropic", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "claude-haiku-5-5,claude-haiku-4-5"
     ),
     "groq": Provider(
         "Groq", "openai", "GROQ_API_KEY", "GROQ_MODEL", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"
@@ -106,9 +107,68 @@ _CAUGHT = (LLMUnavailable, urllib.error.URLError, TimeoutError, OSError, ValueEr
 
 # Shown when the live list cannot be fetched (no key yet, offline, or the provider refused).
 SUGGESTED_MODELS: dict[str, list[str]] = {
-    "gemini": DEFAULT_GEMINI_MODELS.split(","),
-    "openai": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini"],
-    "anthropic": ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5"],
+    # Gemini 3 and later
+    "gemini": [
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-helium",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-pro-preview-customtools",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
+        "gemini-pro-latest",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    ],
+    # GPT-5 and later that work on the Chat Completions API (the -pro, cyber and codex models are Responses-only)
+    "openai": [
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.2",
+    ],
+    # every non-retired Claude model; the Mythos models are limited availability (Anthropic verification programs)
+    "anthropic": [
+        "claude-fable-5-2",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-haiku-5-5",
+        "claude-mythos-5-2",
+        "claude-fable-5-1",
+        "claude-mythos-5-1",
+        "claude-fable-5",
+        "claude-mythos-5",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-opus-4-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+    ],
     "groq": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "openai/gpt-oss-120b"],
     "openrouter": [
         "openai/gpt-4o-mini",
@@ -138,6 +198,29 @@ _NOT_FOR_TEXT = (
     "imagen",
     "learnlm",
 )
+
+
+def _major(model_id: str, prefix: str) -> int | None:
+    found = re.match(rf"{prefix}-(\d+)", model_id)
+    return int(found.group(1)) if found else None
+
+
+def _wanted(name: str, model_id: str, base: str = "") -> bool:
+    """Keep only models this app can use for text: Gemini 3 and later, OpenAI GPT-5 and later (Chat Completions)."""
+    lowered = model_id.lower()
+    if any(word in lowered for word in _NOT_FOR_TEXT):
+        return False
+    if name == "gemini":
+        major = _major(lowered, "gemini")
+        if major is not None:
+            return major >= 3
+        return lowered == "gemini-helium" or (lowered.startswith("gemini-") and lowered.endswith("-latest"))
+    if name == "openai" and "api.openai.com" in base:
+        major = _major(lowered, "gpt")
+        responses_only = any(word in lowered for word in ("-pro", "cyber", "codex", "oss", "chat"))
+        dated_snapshot = re.search(r"-\d{4}-\d{2}-\d{2}$", lowered) is not None
+        return major is not None and major >= 5 and not responses_only and not dated_snapshot
+    return True
 
 
 def _try_models(provider: str, models: str, call) -> str:
@@ -265,7 +348,7 @@ def _fetch_models(name: str, key: str | None, timeout: float) -> list[str]:
         for m in _get(url, {"x-goog-api-key": key}, timeout).get("models", []):
             if "generateContent" in m.get("supportedGenerationMethods", []):
                 found.append(str(m["name"]).removeprefix("models/"))
-        return [m for m in found if not any(word in m.lower() for word in _NOT_FOR_TEXT)]
+        return [m for m in found if _wanted("gemini", m)]
     if spec.kind == "anthropic":
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
         return [m["id"] for m in _get(f"{ANTHROPIC_URL.rsplit('/', 1)[0]}/models?limit=1000", headers, timeout)["data"]]
@@ -281,7 +364,7 @@ def _fetch_models(name: str, key: str | None, timeout: float) -> list[str]:
     base = (os.environ.get(spec.base_url_env) if spec.base_url_env else "") or spec.base_url
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     ids = [m["id"] for m in _get(f"{base.rstrip('/')}/models", headers, timeout)["data"]]
-    return [i for i in ids if not any(word in i.lower() for word in _NOT_FOR_TEXT)]
+    return [i for i in ids if _wanted(name, i, base)]
 
 
 def list_models(name: str, key: str | None = None, timeout: float = 10) -> tuple[list[str], str]:
