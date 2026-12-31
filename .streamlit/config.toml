@@ -6,7 +6,7 @@ gatherUsageStats = false
 
 [theme]
 showWidgetBorder = true
-showSidebarBorder = false
+showSidebarBorder = true
 baseRadius = "10px"
 buttonRadius = "8px"
 baseFontSize = 14
@@ -66,22 +66,24 @@ dataframeHeaderTextColor = "#F1F5F9"
 paddingTop = "1rem"
 paddingBottom = "1.5rem"
 
+# Light mode: the sidebar is black while the main area stays light.
 [theme.light.sidebar]
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#EEF2F7"
-codeBackgroundColor = "#E8EDF4"
-textColor = "#0F172A"
-borderColor = "#DDE3EC"
-primaryColor = "#4F46E5"
-linkColor = "#4F46E5"
-codeTextColor = "#334155"
-
-[theme.dark.sidebar]
-backgroundColor = "#0F1528"
-secondaryBackgroundColor = "#1B2238"
-codeBackgroundColor = "#1B2238"
+backgroundColor = "#090C14"
+secondaryBackgroundColor = "#161B2A"
+codeBackgroundColor = "#161B2A"
 textColor = "#E6EAF2"
-borderColor = "#2A3350"
+borderColor = "#232A3F"
+primaryColor = "#818CF8"
+linkColor = "#A5B4FC"
+codeTextColor = "#C7D2FE"
+
+# Dark mode: a deeper, near-black sidebar so it reads as a separate panel from the navy main area.
+[theme.dark.sidebar]
+backgroundColor = "#03050A"
+secondaryBackgroundColor = "#10162A"
+codeBackgroundColor = "#10162A"
+textColor = "#E6EAF2"
+borderColor = "#262E49"
 primaryColor = "#818CF8"
 linkColor = "#A5B4FC"
 codeTextColor = "#C7D2FE"
