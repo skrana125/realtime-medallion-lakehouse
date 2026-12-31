@@ -107,15 +107,13 @@ def pipeline_panel() -> None:
     up = all(s.running for s in current)
     partial = any(s.running for s in current) and not up
 
-    with st.card("Pipeline", icon=":material/account_tree:", caption=cfg["label"]):
-        for s in current:
-            with st.container(horizontal=True, vertical_alignment="center"):
-                if s.running:
-                    st.badge(s.name, icon=":material/check_circle:", color="green")
-                    st.caption(f"up {pc.format_duration(s.uptime_s)}")
-                else:
-                    st.badge(s.name, icon=":material/stop_circle:", color="gray")
-                    st.caption("stopped")
+    with st.container():
+        st.html(
+            style.pipeline_status_html(
+                html.escape(cfg["label"]),
+                [(s.name, s.running, pc.format_duration(s.uptime_s) if s.running else "") for s in current],
+            )
+        )
         if not pc.kafka_reachable():
             st.error(f"Kafka is not reachable at {KAFKA_BOOTSTRAP_SERVERS}.", icon=":material/error:")
         start, stop = st.columns(2)
@@ -142,6 +140,7 @@ def pipeline_panel() -> None:
 
 
 with st.sidebar:
+    st.html(style.sidebar_brand_html())
     pipeline_panel()
 
 
