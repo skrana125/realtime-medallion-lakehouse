@@ -2,7 +2,27 @@
 
 import pandas as pd
 
-SEVERITY_COLORS = {"high": "#DC2626", "medium": "#D97706", "low": "#64748B"}
+SEVERITY_COLORS = {"high": "#E11D48", "medium": "#F59E0B", "low": "#64748B"}
+ACCENT = "#6366F1"
+ACCENT_SOFT = "#38BDF8"
+
+
+def _gradient(top: str, bottom: str, vertical: bool = True) -> dict:
+    """A linear ECharts gradient, used so fills fade out instead of sitting as flat blocks."""
+    return {
+        "type": "linear",
+        "x": 0,
+        "y": 0,
+        "x2": 0 if vertical else 1,
+        "y2": 1 if vertical else 0,
+        "colorStops": [{"offset": 0, "color": top}, {"offset": 1, "color": bottom}],
+    }
+
+
+AXIS_STYLE = {
+    "xAxis": {"axisLine": {"show": False}, "axisTick": {"show": False}},
+    "yAxis": {"splitLine": {"lineStyle": {"type": "dashed", "opacity": 0.35}}},
+}
 
 
 def _base(extra: dict | None = None) -> dict:
@@ -21,9 +41,18 @@ def throughput_option(df: pd.DataFrame, unit_label: str = "events") -> dict:
         {
             "tooltip": {"trigger": "axis", "valueFormatter": "%,d"},
             "dataset": {"source": data},
-            "xAxis": {"type": "category", "axisLabel": {"hideOverlap": True}},
-            "yAxis": {"type": "value", "minInterval": 1},
-            "series": [{"type": "line", "smooth": True, "showSymbol": False, "areaStyle": {"opacity": 0.2}}],
+            "xAxis": {"type": "category", "axisLabel": {"hideOverlap": True}, **AXIS_STYLE["xAxis"]},
+            "yAxis": {"type": "value", "minInterval": 1, **AXIS_STYLE["yAxis"]},
+            "series": [
+                {
+                    "type": "line",
+                    "smooth": True,
+                    "showSymbol": False,
+                    "lineStyle": {"width": 3, "color": ACCENT},
+                    "itemStyle": {"color": ACCENT},
+                    "areaStyle": {"color": _gradient("rgba(99,102,241,.45)", "rgba(99,102,241,0)")},
+                }
+            ],
         }
     )
 
@@ -32,11 +61,17 @@ def histogram_option(hist: pd.DataFrame, threshold: float | None, unit: str = ""
     """Amount distribution (log-spaced bins when the range is wide) with the absolute alert limit marked."""
     labels = [f"{b:,.4g}" for b in hist["bin_start"]]
     data = pd.DataFrame({"amount": labels, "events": hist["count"]})
-    series: dict = {"type": "bar", "encode": {"x": "amount", "y": "events"}}
+    series: dict = {
+        "type": "bar",
+        "encode": {"x": "amount", "y": "events"},
+        "barCategoryGap": "18%",
+        "itemStyle": {"borderRadius": [6, 6, 0, 0], "color": _gradient(ACCENT, ACCENT_SOFT)},
+    }
     if threshold is not None and len(hist) and hist["bin_start"].min() <= threshold <= hist["bin_end"].max():
         idx = int(((hist["bin_end"] >= threshold) & (hist["bin_start"] <= threshold)).idxmax())
         series["markLine"] = {
             "symbol": "none",
+            "lineStyle": {"color": SEVERITY_COLORS["high"], "type": "dashed", "width": 2},
             "label": {"formatter": f"alert limit {threshold:,.4g}{(' ' + unit) if unit else ''}"},
             "data": [{"xAxis": labels[idx]}],
         }
@@ -44,8 +79,8 @@ def histogram_option(hist: pd.DataFrame, threshold: float | None, unit: str = ""
         {
             "tooltip": {"trigger": "axis", "valueFormatter": "%,d"},
             "dataset": {"source": data},
-            "xAxis": {"type": "category", "name": unit, "axisLabel": {"hideOverlap": True}},
-            "yAxis": {"type": "value", "minInterval": 1},
+            "xAxis": {"type": "category", "name": unit, "axisLabel": {"hideOverlap": True}, **AXIS_STYLE["xAxis"]},
+            "yAxis": {"type": "value", "minInterval": 1, **AXIS_STYLE["yAxis"]},
             "series": [series],
         }
     )
@@ -58,9 +93,18 @@ def alerts_option(df: pd.DataFrame) -> dict:
         {
             "tooltip": {"trigger": "axis"},
             "dataset": {"source": data},
-            "xAxis": {"type": "category", "axisLabel": {"hideOverlap": True}},
-            "yAxis": {"type": "value", "minInterval": 1},
-            "series": [{"type": "bar", "itemStyle": {"color": SEVERITY_COLORS["high"]}}],
+            "xAxis": {"type": "category", "axisLabel": {"hideOverlap": True}, **AXIS_STYLE["xAxis"]},
+            "yAxis": {"type": "value", "minInterval": 1, **AXIS_STYLE["yAxis"]},
+            "series": [
+                {
+                    "type": "bar",
+                    "barCategoryGap": "30%",
+                    "itemStyle": {
+                        "borderRadius": [6, 6, 0, 0],
+                        "color": _gradient(SEVERITY_COLORS["high"], "#FB923C"),
+                    },
+                }
+            ],
         }
     )
 
@@ -72,9 +116,19 @@ def category_option(df: pd.DataFrame, top: int = 12) -> dict:
         {
             "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}, "valueFormatter": "%,d"},
             "dataset": {"source": shown[["category", "events"]]},
-            "xAxis": {"type": "value"},
-            "yAxis": {"type": "category"},
-            "series": [{"type": "bar", "encode": {"x": "events", "y": "category"}}],
+            "xAxis": {"type": "value", "splitLine": {"lineStyle": {"type": "dashed", "opacity": 0.35}}},
+            "yAxis": {"type": "category", "axisLine": {"show": False}, "axisTick": {"show": False}},
+            "series": [
+                {
+                    "type": "bar",
+                    "encode": {"x": "events", "y": "category"},
+                    "barCategoryGap": "35%",
+                    "itemStyle": {
+                        "borderRadius": [0, 8, 8, 0],
+                        "color": _gradient(ACCENT, ACCENT_SOFT, vertical=False),
+                    },
+                }
+            ],
         }
     )
 

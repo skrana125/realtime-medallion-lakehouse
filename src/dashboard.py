@@ -5,6 +5,7 @@ pipeline (own Kafka topic, Delta tables, checkpoints, logs and validation), so s
 live health first (KPIs, charts, alerts) and keeps the controls for sending data in their own tab.
 """
 
+import html
 import json
 import os
 import subprocess
@@ -15,6 +16,7 @@ import streamlit as st
 
 import dashboard_charts as charts
 import dashboard_data as data
+import dashboard_style as style
 import ingest
 import llm
 import process_control as pc
@@ -48,7 +50,8 @@ def _label(key: str) -> str:
     return LIVE_SOURCES[key]["label"]
 
 
-st.title("Real-time medallion lakehouse", icon=":material/stacked_bar_chart:", anchor=False)
+st.html(style.page_css())
+hero_slot = st.empty()
 
 pick_group, pick_feed = st.columns([3, 2], vertical_alignment="bottom")
 group = pick_group.segmented_control(
@@ -70,7 +73,17 @@ else:
 cfg = MODES[mode]
 paths = table_paths(mode_dir(mode))
 unit = cfg["unit"]
-st.caption(cfg["blurb"])
+hero_slot.html(
+    style.hero_html(
+        "Real-time medallion lakehouse",
+        html.escape(cfg["blurb"]),
+        [
+            f"Source: {html.escape(cfg['label'])}",
+            f"Topic: {html.escape(cfg['topic'])}",
+            "Bronze &rarr; Silver &rarr; Gold",
+        ],
+    )
+)
 
 alive = pc.alive_pids()
 statuses = pc.pipeline_status(mode, alive)
