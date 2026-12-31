@@ -48,11 +48,10 @@ def _label(key: str) -> str:
     return LIVE_SOURCES[key]["label"]
 
 
-header = st.container(horizontal=True, vertical_alignment="center")
-with header:
-    st.title("Real-time medallion lakehouse", icon=":material/stacked_bar_chart:", anchor=False)
+st.title("Real-time medallion lakehouse", icon=":material/stacked_bar_chart:", anchor=False)
 
-group = st.segmented_control(
+pick_group, pick_feed = st.columns([3, 2], vertical_alignment="bottom")
+group = pick_group.segmented_control(
     "Data source",
     list(GROUPS),
     default="synthetic",
@@ -62,7 +61,9 @@ group = st.segmented_control(
     bind="query-params",
 )
 if group == "live":
-    source = st.selectbox("Real-time feed", list(LIVE_SOURCES), format_func=_label, key="feed", bind="query-params")
+    source = pick_feed.selectbox(
+        "Real-time feed", list(LIVE_SOURCES), format_func=_label, key="feed", bind="query-params"
+    )
     mode = f"live_{source}"
 else:
     mode = group
@@ -73,8 +74,6 @@ st.caption(cfg["blurb"])
 
 alive = pc.alive_pids()
 statuses = pc.pipeline_status(mode, alive)
-pipeline_up = all(s.running for s in statuses)
-pipeline_partial = any(s.running for s in statuses) and not pipeline_up
 feed_option_key = f"option_{cfg.get('source', mode)}"
 
 
@@ -87,44 +86,65 @@ def current_feed_option() -> str:
 
 
 # ------------------------------------------------------------------------------------------ sidebar
-with st.sidebar:
-    st.subheader("Pipeline", anchor=False)
-    st.caption(cfg["label"])
-    for s in statuses:
-        with st.container(horizontal=True, vertical_alignment="center"):
-            if s.running:
-                st.badge(s.name, icon=":material/check_circle:", color="green")
-                st.caption(f"up {pc.format_duration(s.uptime_s)}")
-            else:
-                st.badge(s.name, icon=":material/stop_circle:", color="gray")
-                st.caption("stopped")
+@st.fragment(run_every=REFRESH)
+def pipeline_panel() -> None:
+    """Process status, Start and Stop. A fragment, so the badges stay current without rerunning the page."""
+    alive_now = pc.alive_pids()
+    current = pc.pipeline_status(mode, alive_now)
+    up = all(s.running for s in current)
+    partial = any(s.running for s in current) and not up
 
-    if not pc.kafka_reachable():
-        st.error(f"Kafka is not reachable at {KAFKA_BOOTSTRAP_SERVERS}.", icon=":material/error:")
+    with st.card("Pipeline", icon=":material/account_tree:", caption=cfg["label"]):
+        for s in current:
+            with st.container(horizontal=True, vertical_alignment="center"):
+                if s.running:
+                    st.badge(s.name, icon=":material/check_circle:", color="green")
+                    st.caption(f"up {pc.format_duration(s.uptime_s)}")
+                else:
+                    st.badge(s.name, icon=":material/stop_circle:", color="gray")
+                    st.caption("stopped")
+        if not pc.kafka_reachable():
+            st.error(f"Kafka is not reachable at {KAFKA_BOOTSTRAP_SERVERS}.", icon=":material/error:")
+        start, stop = st.columns(2)
+        if start.button(
+            "Start",
+            type="primary",
+            icon=":material/play_arrow:",
+            width="stretch",
+            disabled=up,
+            help="Starts Bronze, Silver and Gold" + (" and the live feed" if group == "live" else ""),
+        ):
+            pc.start_pipeline(mode, current_feed_option(), alive_now)
+            st.rerun()
+        if stop.button("Stop", icon=":material/stop:", width="stretch", disabled=not any(s.running for s in current)):
+            pc.stop_pipeline(mode)
+            st.rerun()
+        if partial:
+            st.caption("Some processes are stopped. Start launches only the missing ones.")
 
-    start, stop = st.columns(2)
-    if start.button(
-        "Start pipeline",
-        type="primary",
-        icon=":material/play_arrow:",
-        width="stretch",
-        disabled=pipeline_up,
-        help="Starts Bronze, Silver and Gold" + (" and the live feed" if group == "live" else ""),
-    ):
-        pc.start_pipeline(mode, current_feed_option(), alive)
-        st.rerun()
-    if stop.button("Stop", icon=":material/stop:", width="stretch", disabled=not any(s.running for s in statuses)):
-        pc.stop_pipeline(mode)
-        st.rerun()
-    if pipeline_partial:
-        st.caption("Some processes are stopped. Start pipeline starts only the missing ones.")
-
-    others = [MODES[m]["label"] for m in pc.running_modes(alive) if m != mode]
+    others = [MODES[m]["label"] for m in pc.running_modes(alive_now) if m != mode]
     if others:
         st.warning("Also running: " + ", ".join(others), icon=":material/memory:")
         st.caption("Each pipeline runs three Spark JVMs (about 1 GB each).")
 
-    with st.expander("AI explanations", icon=":material/auto_awesome:"):
+
+with st.sidebar:
+    pipeline_panel()
+    with st.expander("Connection", icon=":material/settings_ethernet:"):
+        st.caption("Kafka")
+        st.code(KAFKA_BOOTSTRAP_SERVERS, language=None)
+        st.caption("Topic")
+        st.code(cfg["topic"], language=None)
+        st.caption("Data folder")
+        st.code(str(mode_dir(mode)), language=None)
+        st.caption("Alert thresholds")
+        st.code(cfg["profile"], language=None)
+
+
+# ------------------------------------------------------------------------------------------ AI settings
+def ai_settings() -> None:
+    """Provider, key and model for alert explanations, in a popover next to where they are used."""
+    with st.popover("AI settings", icon=":material/tune:"):
         st.caption("Pick the model provider used to explain alerts. Keys stay in this browser session only.")
         llm_keys: dict[str, str] = st.session_state.setdefault("llm_keys", {})
         llm_models: dict[str, str] = st.session_state.setdefault("llm_models", {})
@@ -172,12 +192,13 @@ with st.sidebar:
         llm_models[setup] = "" if picked == DEFAULT_MODEL else picked
         if models_note:
             st.caption(models_note)
-        if st.button("Reload model list", icon=":material/refresh:", width="stretch"):
-            cached_models.clear()
-            st.rerun()
         ready = [llm.PROVIDERS[n].label for n in llm.PRIORITY if llm.has_key(n, llm_keys)]
         st.caption("Keys set: " + (", ".join(ready) if ready else "none"))
-        if st.button("Test connection", icon=":material/network_check:", width="stretch"):
+        reload_col, test_col = st.columns(2)
+        if reload_col.button("Reload models", icon=":material/refresh:", width="stretch"):
+            cached_models.clear()
+            st.rerun()
+        if test_col.button("Test", icon=":material/network_check:", width="stretch", help="Send one tiny request"):
             with st.spinner(f"Asking {spec.label} ..."):
                 ok, detail = llm.check_provider(setup, llm_keys.get(setup) or None, llm_models.get(setup) or None)
             if ok:
@@ -185,69 +206,180 @@ with st.sidebar:
             else:
                 st.error(f"{spec.label}: {detail}", icon=":material/error:")
 
-    with st.expander("Advanced", icon=":material/tune:"):
-        st.caption("Kafka")
-        st.code(KAFKA_BOOTSTRAP_SERVERS, language=None)
-        st.caption("Topic")
-        st.code(cfg["topic"], language=None)
-        st.caption("Data folder")
-        st.code(str(mode_dir(mode)), language=None)
-        st.caption("Alert thresholds")
-        st.code(cfg["profile"], language=None)
-
 
 # ------------------------------------------------------------------------------------------ live health
+HEALTH_STYLE = {
+    "ok": ("green", ":material/check_circle:"),
+    "info": ("blue", ":material/hourglass_top:"),
+    "warning": ("orange", ":material/warning:"),
+    "error": ("red", ":material/error:"),
+    "idle": ("gray", ":material/pause_circle:"),
+}
+
+
+# Reads are cached by the table's Delta version, so an idle table costs nothing per refresh and the cards do not
+# flicker; a new commit changes the version and the next refresh reads fresh data.
+@st.cache_data(show_spinner=False, max_entries=16)
+def cached_counts(table_state: tuple) -> data.LayerCounts:
+    """`table_state` is ((layer, path, version), ...), so two pipelines never share a cached result."""
+    return data.layer_counts({layer: path for layer, path, _ in table_state})
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def cached_recent(path: str, version: int | None, minutes: int):
+    return data.read_recent(path, ["ingest_ts", "amount", "category"], minutes=minutes)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def cached_tail(path: str, version: int | None, rows: int):
+    return data.read_table(path, tail_rows=rows)
+
+
+def _table_state() -> tuple:
+    return tuple((layer, paths[layer], data.table_version(paths[layer])) for layer in data.LAYERS)
+
+
+def _threshold() -> float:
+    import config
+
+    return config.profile_thresholds(cfg["profile"])["amount_abs"]
+
+
+def _unit_suffix() -> str:
+    return f", in {unit}" if unit else ""
+
+
+def _lag_value(k: data.Kpis) -> tuple[str, str | None]:
+    """Headline and detail for the lag metric: "Caught up" or how many batches behind."""
+    if k.bronze_to_silver_lag is None and k.silver_to_gold_lag is None:
+        return "n/a", None
+    silver, gold = k.bronze_to_silver_lag or 0, k.silver_to_gold_lag or 0
+    total = silver + gold
+    value = "Caught up" if total == 0 else f"{total} behind"
+    return value, f"Silver {silver} · Gold {gold}"
+
+
+def _empty_state() -> None:
+    steps = {
+        "synthetic": ("Generate events", "Open Data input and press Generate and send."),
+        "upload": ("Upload a file", "Open Data input, map your columns and send."),
+        "live": ("Feed starts itself", "The live feed starts together with the streams."),
+    }[group]
+    with st.grid(3, gap="small"):
+        for icon, title, text in (
+            (
+                ":material/play_circle:",
+                "Start the pipeline",
+                "Press Start in the sidebar. Spark needs a minute or two.",
+            ),
+            (":material/send:", *steps),
+            (":material/monitoring:", "Watch it live", "This page fills in and refreshes by itself."),
+        ):
+            with st.container(border=True):
+                st.markdown(f"##### {icon} {title}")
+                st.caption(text)
+
+
 @st.fragment(run_every=REFRESH)
 def live_overview() -> None:
-    """KPI row plus charts; refreshes by itself without rerunning the rest of the page."""
-    counts = data.layer_counts(paths)
+    """Health banner, KPI wall and charts; refreshes by itself without rerunning the rest of the page."""
+    counts = cached_counts(_table_state())
+    alive_now = pc.alive_pids()
+    current = pc.pipeline_status(mode, alive_now)
+    newest = data.newest_timestamp(paths["silver"]) if counts.has_data else None
+    age = data.freshness_seconds(newest)
+    lag = data.stream_lag(mode_dir(mode), paths) if counts.has_data else {}
+    health = data.pipeline_health(
+        kafka_ok=pc.kafka_reachable(),
+        running=sum(s.running for s in current),
+        total=len(current),
+        has_data=counts.has_data,
+        age_s=age,
+        lag_total=sum(v or 0 for v in lag.values()),
+        expects_stream=group == "live",
+    )
+    color, icon = HEALTH_STYLE[health.level]
+    with st.container(border=True, horizontal=True, vertical_alignment="center"):
+        st.badge(health.title, icon=icon, color=color)
+        st.caption(health.detail)
+        st.space("stretch")
+        st.caption(f"Updated {datetime.now():%H:%M:%S}")
+
     if not counts.has_data:
-        with st.container(border=True):
-            st.markdown("**No data yet.**")
-            hint = {
-                "synthetic": "Press **Start pipeline**, then generate events in the Data input tab.",
-                "upload": "Press **Start pipeline**, then upload a file in the Data input tab.",
-                "live": "Press **Start pipeline**: it starts the three streams and the live feed together.",
-            }[group]
-            st.write(hint)
-            st.caption("Spark takes a minute or two to warm up; this panel updates by itself.")
+        _empty_state()
         return
 
-    recent = data.read_recent(paths["silver"], ["ingest_ts", "amount", "category"], minutes=30)
-    newest = data.newest_timestamp(paths["silver"])
+    recent = cached_recent(paths["silver"], data.table_version(paths["silver"]), 30)
     throughput = data.throughput_series(recent)
-    alerts_df = data.prepare_alerts(data.read_table(paths["alerts"], tail_rows=5000), _threshold())
-    kpis = data.compute_kpis(
-        counts, data.stream_lag(mode_dir(mode), paths), throughput, counts.alerts, data.freshness_seconds(newest)
+    alerts_df = data.prepare_alerts(
+        cached_tail(paths["alerts"], data.table_version(paths["alerts"]), 5000), _threshold()
     )
+    per_minute = data.alerts_per_minute(alerts_df)
+    kpis = data.compute_kpis(counts, lag, throughput, counts.alerts, age)
+    lag_value, lag_detail = _lag_value(kpis)
+    quiet = age is not None and age > data.STALE_AFTER_S
+    recent_n = 0 if recent is None else recent.num_rows
 
-    with st.container(horizontal=True):
+    with st.grid("auto", min_column_width=220, gap="small"):
         st.metric(
-            "Events / s",
+            "Events per second",
             "n/a" if kpis.events_per_sec is None else f"{kpis.events_per_sec:.1f}",
+            icon=":material/speed:",
             border=True,
+            height="stretch",
+            chart_data=throughput["events"].tolist() if len(throughput) > 1 else None,
+            chart_type="area",
             help="Average over the last complete minutes (by ingest time).",
         )
         st.metric(
             "Latest event",
             data.humanize_age(kpis.last_event_age_s),
+            delta="No new events" if quiet else None,
+            delta_color="orange",
+            delta_arrow="off",
+            icon=":material/schedule:",
             border=True,
+            height="stretch",
             help="Time since the newest event reached Silver.",
         )
         st.metric(
             "Pipeline lag",
-            _lag_text(kpis),
+            lag_value,
+            delta=lag_detail,
+            delta_color="off",
+            delta_arrow="off",
+            icon=":material/sync:",
             border=True,
+            height="stretch",
             help="Delta versions each stage still has to consume from the stage before it. 0 means caught up.",
         )
         st.metric(
             "Quarantined",
             "n/a" if kpis.quarantine_pct is None else f"{kpis.quarantine_pct:.2f}%",
+            icon=":material/shield:",
             border=True,
+            height="stretch",
             help="Share of received records that failed validation and went to the quarantine table.",
         )
-        st.metric("Alerts", f"{counts.alerts or 0:,}", border=True, help="Alerts recorded in the Gold alerts table.")
-        st.metric("Silver events", f"{counts.silver or 0:,}", border=True)
+        st.metric(
+            "Alerts",
+            f"{counts.alerts or 0:,}",
+            icon=":material/notifications_active:",
+            border=True,
+            height="stretch",
+            chart_data=per_minute["alerts"].tolist() if len(per_minute) > 1 else None,
+            chart_type="bar",
+            help="Alerts recorded in the Gold alerts table.",
+        )
+        st.metric(
+            "Silver events",
+            f"{counts.silver or 0:,}",
+            delta=f"{recent_n:,} in 30 min" if recent_n else None,
+            icon=":material/database:",
+            border=True,
+            height="stretch",
+            help="Clean, de-duplicated events in the Silver table.",
+        )
 
     left, right = st.columns(2)
     with left.card("Throughput", icon=":material/speed:", caption="Events per minute, last 30 min"):
@@ -272,13 +404,12 @@ def live_overview() -> None:
 
     left, right = st.columns(2)
     with left.card("Alerts per minute", icon=":material/notifications_active:", caption="Last 60 min"):
-        per_minute = data.alerts_per_minute(alerts_df)
         if per_minute.empty:
             st.caption("No alerts yet.")
         else:
             st.echarts_chart(charts.alerts_option(per_minute), height=240, alt="Alerts per minute")
     with right.card("Busiest categories", icon=":material/category:", caption="Events in the last 60 min"):
-        summary = data.category_summary(data.read_table(paths["metrics"], tail_rows=20000))
+        summary = data.category_summary(cached_tail(paths["metrics"], data.table_version(paths["metrics"]), 20000))
         if summary.empty:
             st.caption("No category windows yet.")
         else:
@@ -289,25 +420,9 @@ def live_overview() -> None:
             )
 
 
-def _threshold() -> float:
-    import config
-
-    return config.profile_thresholds(cfg["profile"])["amount_abs"]
-
-
-def _unit_suffix() -> str:
-    return f", in {unit}" if unit else ""
-
-
-def _lag_text(k: data.Kpis) -> str:
-    if k.bronze_to_silver_lag is None and k.silver_to_gold_lag is None:
-        return "n/a"
-    parts = [("B→S", k.bronze_to_silver_lag), ("S→G", k.silver_to_gold_lag)]
-    return " · ".join(f"{name} {'?' if v is None else v}" for name, v in parts)
-
-
 live_overview()
 
+st.space("small")
 tab_input, tab_alerts, tab_validate, tab_logs = st.tabs(
     [
         ":material/upload: Data input",
@@ -415,7 +530,9 @@ def render_upload() -> None:
                 ensure_topic(cfg["topic"])
                 sent = ingest.send_events(events_to_send, topic=cfg["topic"], progress=lambda n, t: bar.progress(n / t))
                 ingest.write_upload_manifest(mode_dir("upload") / "uploads", uploaded.name, events_to_send, report)
-                st.success(f"Sent {sent:,} events to `{cfg['topic']}`. Press Start pipeline, then open Validation.")
+                st.success(
+                    f"Sent {sent:,} events to `{cfg['topic']}`. Press Start in the sidebar, then open Validation."
+                )
             except Exception as exc:  # Kafka down, etc.
                 st.error(f"Could not publish to Kafka at {KAFKA_BOOTSTRAP_SERVERS}: {exc}")
 
@@ -458,7 +575,7 @@ def render_live() -> None:
             st.text_input(option_spec["label"], option_spec["default"], key=key, disabled=locked)
         if locked:
             st.caption("Stop the pipeline to change this setting.")
-    st.caption("**Start pipeline** in the sidebar starts the three streams and this feed together.")
+    st.caption("**Start** in the sidebar starts the three streams and this feed together.")
 
 
 with tab_input:
@@ -466,8 +583,9 @@ with tab_input:
 
 
 # ------------------------------------------------------------------------------------------ alerts
-FILTER_KEYS = ("f_reason", "f_cat", "f_sev", "f_window")
 WINDOWS = {"Last 15 min": 15, "Last hour": 60, "Last 24 h": 1440, "All": None}
+SEVERITY_COLOR = {"high": "red", "medium": "orange", "low": "gray"}
+SEVERITY_ICON = {"high": ":material/priority_high:", "medium": ":material/warning:", "low": ":material/info:"}
 
 
 def reset_alert_filters() -> None:
@@ -475,30 +593,53 @@ def reset_alert_filters() -> None:
     st.session_state.f_window = "All"
 
 
+def _alert_key(row: pd.Series) -> str:
+    """Stable widget key for one alert (an event can raise more than one kind of alert)."""
+    return f"{row['event_id']}|{row['alert_reason']}"
+
+
+def explain_in_card(row: pd.Series) -> None:
+    """Ask the chosen provider about this one alert and show the answer inside its card."""
+    chosen = st.session_state.get("llm_provider", llm.AUTO)
+    alert = json.loads(json.dumps(row.to_dict(), default=str))
+    with st.spinner("Asking the model ..."):
+        text, answered_by = llm.explain_alert(
+            alert,
+            provider=chosen,
+            keys=st.session_state.get("llm_keys"),
+            models=st.session_state.get("llm_models"),
+        )
+    who = llm.PROVIDERS[answered_by].label if answered_by in llm.PROVIDERS else "rule-based summary"
+    st.session_state[f"explained_{_alert_key(row)}"] = (text, who)
+
+
 @st.fragment(run_every=REFRESH)
 def render_alerts() -> None:
-    alerts = data.prepare_alerts(data.read_table(paths["alerts"], tail_rows=5000), _threshold())
+    alerts = data.prepare_alerts(cached_tail(paths["alerts"], data.table_version(paths["alerts"]), 5000), _threshold())
     if alerts.empty:
-        st.caption("No alerts yet. They appear here as soon as the Gold stream flags something.")
+        with st.container(border=True):
+            st.markdown("**No alerts yet.**")
+            st.caption("They appear here as soon as the Gold stream flags something unusual.")
         return
 
     sev = charts.severity_counts(alerts)
-    with st.container(horizontal=True):
+    with st.grid(3, gap="small"):
         st.metric(
             "High",
             f"{sev['high']:,}",
+            icon=":material/priority_high:",
             border=True,
             help="Statistical spike that is also over the limit, or far over it.",
         )
-        st.metric("Medium", f"{sev['medium']:,}", border=True)
-        st.metric("Low", f"{sev['low']:,}", border=True, help="Per-user spend velocity.")
+        st.metric("Medium", f"{sev['medium']:,}", icon=":material/warning:", border=True)
+        st.metric("Low", f"{sev['low']:,}", icon=":material/info:", border=True, help="Per-user spend velocity.")
 
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        st.multiselect("Reason", list(data.ALERT_REASONS), format_func=data.ALERT_REASONS.get, key="f_reason")
-        st.multiselect("Category", sorted(alerts["category"].unique()), key="f_cat")
-        st.multiselect("Severity", list(data.SEVERITY_ORDER), key="f_sev")
-        st.selectbox("Time", list(WINDOWS), key="f_window")
-        st.button("Reset", icon=":material/restart_alt:", type="tertiary", on_click=reset_alert_filters)
+    with st.card("Filters", icon=":material/filter_list:"):
+        f1, f2, f3, f4 = st.columns(4, vertical_alignment="bottom")
+        f1.multiselect("Reason", list(data.ALERT_REASONS), format_func=data.ALERT_REASONS.get, key="f_reason")
+        f2.multiselect("Category", sorted(alerts["category"].unique()), key="f_cat")
+        f3.multiselect("Severity", list(data.SEVERITY_ORDER), key="f_sev")
+        f4.selectbox("Time", list(WINDOWS), key="f_window")
 
     shown = data.filter_alerts(
         alerts,
@@ -507,7 +648,20 @@ def render_alerts() -> None:
         st.session_state.get("f_sev"),
         WINDOWS[st.session_state.get("f_window", "All")],
     )
-    st.caption(f"Showing {len(shown):,} of {len(alerts):,} recent alerts (newest {len(alerts):,} loaded).")
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(f"Showing {len(shown):,} of {len(alerts):,} recent alerts")
+        st.space("stretch")
+        st.button("Reset filters", icon=":material/restart_alt:", type="tertiary", on_click=reset_alert_filters)
+        ai_settings()
+        st.download_button(
+            "CSV",
+            data.to_csv_bytes(shown),
+            f"alerts_{mode}.csv",
+            "text/csv",
+            icon=":material/download:",
+            type="tertiary",
+            help="Download the alerts that match the filters",
+        )
     if shown.empty:
         st.info("No alerts match these filters.", icon=":material/filter_alt_off:")
         return
@@ -515,53 +669,40 @@ def render_alerts() -> None:
     page_size = 8
     pages = max(1, -(-len(shown) // page_size))
     page = st.pagination(pages, key="alert_page") if pages > 1 else 1
-    window = shown.iloc[(page - 1) * page_size : page * page_size]
-    colors = {"high": "red", "medium": "orange", "low": "gray"}
-    for _, row in window.iterrows():
+    chosen = st.session_state.get("llm_provider", llm.AUTO)
+    who = "auto" if chosen == llm.AUTO else llm.PROVIDERS[chosen].label
+    for _, row in shown.iloc[(page - 1) * page_size : page * page_size].iterrows():
         with st.container(border=True):
             with st.container(horizontal=True, vertical_alignment="center"):
-                st.badge(row["severity"], color=colors[row["severity"]])
-                st.markdown(f"**{row['reason']}** · `{row['category']}` · `{row['user_id']}`")
+                st.badge(
+                    row["severity"].capitalize(),
+                    icon=SEVERITY_ICON[row["severity"]],
+                    color=SEVERITY_COLOR[row["severity"]],
+                )
+                st.markdown(f"**{row['reason']}**")
+                st.caption(f"{row['category']} · {row['user_id']}")
+                st.space("stretch")
                 st.caption(str(row["event_ts"])[:19] + " UTC")
             st.write(data.explain_alert(row.to_dict(), unit))
-    st.download_button(
-        "Download these alerts (CSV)",
-        data.to_csv_bytes(shown),
-        f"alerts_{mode}.csv",
-        "text/csv",
-        icon=":material/download:",
-    )
-    st.session_state["_alerts_shown"] = shown.to_dict("records")
+            saved = st.session_state.get(f"explained_{_alert_key(row)}")
+            if saved:
+                text, answered_by = saved
+                with st.container(border=True):
+                    st.caption(f":material/auto_awesome: {answered_by}")
+                    st.write(text)
+            else:
+                st.button(
+                    f"Explain with AI ({who})",
+                    key=f"explain_{_alert_key(row)}",
+                    icon=":material/auto_awesome:",
+                    type="tertiary",
+                    on_click=explain_in_card,
+                    args=(row,),
+                )
 
 
 with tab_alerts:
     render_alerts()
-    shown_records = st.session_state.get("_alerts_shown") or []
-    if shown_records:
-        st.subheader("Explain an alert", anchor=False)
-        labels = [
-            f"{str(r['event_ts'])[:19]} | {r['user_id']} | "
-            f"{data.ALERT_REASONS.get(r['alert_reason'], r['alert_reason'])}"
-            for r in shown_records[:100]
-        ]
-        pick = st.selectbox("Alert", range(len(labels)), format_func=labels.__getitem__, key="explain_pick")
-        chosen = st.session_state.get("llm_provider", llm.AUTO)
-        who = "auto" if chosen == llm.AUTO else llm.PROVIDERS[chosen].label
-        if st.button(f"Explain with AI ({who})", icon=":material/auto_awesome:"):
-            alert = json.loads(json.dumps(shown_records[pick], default=str))
-            with st.spinner("Asking the model ..."):
-                text, answered_by = llm.explain_alert(
-                    alert,
-                    provider=chosen,
-                    keys=st.session_state.get("llm_keys"),
-                    models=st.session_state.get("llm_models"),
-                )
-            st.caption(
-                "Answered by: **"
-                + (llm.PROVIDERS[answered_by].label if answered_by in llm.PROVIDERS else "rule-based summary")
-                + "**"
-            )
-            st.write(text)
 
 
 # ------------------------------------------------------------------------------------------ validation

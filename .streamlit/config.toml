@@ -1,83 +1,87 @@
-# Dense dual-mode dashboard theme (adapted from Streamlit's dense-dashboard template).
-# System fonts only, so the app makes no external requests. The light/dark toggle stays available.
+# Dashboard theme: a calm slate base with one indigo accent. Light and dark are both designed (the toggle stays
+# available). System fonts only, so the app makes no external requests. No custom CSS anywhere.
 
 [browser]
 gatherUsageStats = false
 
 [theme]
 showWidgetBorder = true
-showSidebarBorder = true
-baseRadius = "6px"
-buttonRadius = "6px"
+showSidebarBorder = false
+baseRadius = "10px"
+buttonRadius = "8px"
 baseFontSize = 14
 baseFontWeight = 400
-codeFontSize = "13px"
-headingFontSizes = ["28px", "22px", "18px", "16px", "14px", "12px"]
-headingFontWeights = [700, 600, 600, 600, 500, 500]
+codeFontSize = "12.5px"
+headingFontSizes = ["30px", "21px", "17px", "15px", "14px", "12px"]
+headingFontWeights = [750, 650, 650, 600, 600, 600]
+metricValueFontSize = "2rem"
+metricValueFontWeight = 650
 linkUnderline = false
-paddingTop = "0.5rem"
+paddingTop = "1.5rem"
 paddingBottom = "3rem"
 
 [theme.light]
-primaryColor = "#1D4ED8"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F1F5F9"
-codeBackgroundColor = "#F1F5F9"
+primaryColor = "#4F46E5"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#EEF2F7"
+codeBackgroundColor = "#E8EDF4"
 textColor = "#0F172A"
-linkColor = "#1D4ED8"
-borderColor = "#CBD5E1"
+linkColor = "#4F46E5"
+borderColor = "#DDE3EC"
 codeTextColor = "#334155"
 greenColor = "#059669"
-redColor = "#DC2626"
-yellowColor = "#D97706"
+redColor = "#E11D48"
+yellowColor = "#CA8A04"
 orangeColor = "#EA580C"
-blueColor = "#1D4ED8"
+blueColor = "#2563EB"
 violetColor = "#7C3AED"
 grayColor = "#64748B"
-chartCategoricalColors = ["#1D4ED8", "#059669", "#7C3AED", "#DC2626", "#D97706", "#0284C7", "#64748B", "#EA580C"]
-dataframeBorderColor = "#CBD5E1"
-dataframeHeaderBackgroundColor = "#E2E8F0"
+chartCategoricalColors = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#E11D48", "#8B5CF6", "#14B8A6", "#64748B"]
+dataframeBorderColor = "#DDE3EC"
+dataframeHeaderBackgroundColor = "#E8EDF4"
 dataframeHeaderTextColor = "#0F172A"
 
 [theme.dark]
-primaryColor = "#2563EB"
-backgroundColor = "#0F172A"
-secondaryBackgroundColor = "#1E293B"
-codeBackgroundColor = "#1E293B"
-textColor = "#F1F5F9"
-linkColor = "#60A5FA"
-borderColor = "#334155"
-codeTextColor = "#CBD5E1"
+primaryColor = "#818CF8"
+backgroundColor = "#0B1020"
+secondaryBackgroundColor = "#151B2E"
+codeBackgroundColor = "#1B2238"
+textColor = "#E6EAF2"
+linkColor = "#A5B4FC"
+borderColor = "#2A3350"
+codeTextColor = "#C7D2FE"
 greenColor = "#34D399"
-redColor = "#F87171"
-yellowColor = "#FBBF24"
+redColor = "#FB7185"
+yellowColor = "#FACC15"
 orangeColor = "#FB923C"
 blueColor = "#60A5FA"
 violetColor = "#A78BFA"
 grayColor = "#94A3B8"
-chartCategoricalColors = ["#60A5FA", "#34D399", "#A78BFA", "#F87171", "#FBBF24", "#38BDF8", "#94A3B8", "#FB923C"]
-dataframeBorderColor = "#334155"
-dataframeHeaderBackgroundColor = "#1E293B"
-dataframeHeaderTextColor = "#F8FAFC"
+chartCategoricalColors = ["#818CF8", "#38BDF8", "#34D399", "#FBBF24", "#FB7185", "#A78BFA", "#2DD4BF", "#94A3B8"]
+dataframeBorderColor = "#2A3350"
+dataframeHeaderBackgroundColor = "#1B2238"
+dataframeHeaderTextColor = "#F1F5F9"
 
 [theme.sidebar]
-paddingTop = "0.5rem"
+paddingTop = "1rem"
 paddingBottom = "1.5rem"
 
 [theme.light.sidebar]
 backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F1F5F9"
-codeBackgroundColor = "#E2E8F0"
+secondaryBackgroundColor = "#EEF2F7"
+codeBackgroundColor = "#E8EDF4"
 textColor = "#0F172A"
-borderColor = "#CBD5E1"
-primaryColor = "#1D4ED8"
-linkColor = "#1D4ED8"
+borderColor = "#DDE3EC"
+primaryColor = "#4F46E5"
+linkColor = "#4F46E5"
+codeTextColor = "#334155"
 
 [theme.dark.sidebar]
-backgroundColor = "#020617"
-secondaryBackgroundColor = "#1E293B"
-codeBackgroundColor = "#1E293B"
-textColor = "#F1F5F9"
-borderColor = "#334155"
-primaryColor = "#2563EB"
-linkColor = "#60A5FA"
+backgroundColor = "#0F1528"
+secondaryBackgroundColor = "#1B2238"
+codeBackgroundColor = "#1B2238"
+textColor = "#E6EAF2"
+borderColor = "#2A3350"
+primaryColor = "#818CF8"
+linkColor = "#A5B4FC"
+codeTextColor = "#C7D2FE"

@@ -65,6 +65,18 @@ streamlit run src\dashboard.py --server.address 127.0.0.1
 
 Pick a data mode, start/stop its streams, send data, see layer counts and alerts, run that mode's validation, and explain an alert with the LLM.
 
+Design notes:
+
+- **Overview**: a health banner (healthy / partly running / feed gone quiet / Kafka down), a wall of six equal-height
+  KPI cards with sparklines (events/s, latest event, pipeline lag, quarantined, alerts, Silver events) and four charts.
+  It refreshes itself every few seconds; Delta reads are cached per table version so idle refreshes are cheap.
+- **Sidebar**: a live pipeline card (per-process status, Start/Stop, a warning when another mode's pipeline is still
+  running) and a collapsed Connection section for Kafka, topic, data folder and thresholds.
+- **Alerts**: severity totals, filters, CSV export and one card per alert, each with its own *Explain with AI* button;
+  the provider and model are chosen in the *AI settings* popover.
+- **Theme**: indigo accent with light and dark variants in `.streamlit/config.toml` (system fonts, no custom CSS).
+- Process liveness uses the OS API directly (`OpenProcess` on Windows) because `tasklist` took up to two minutes here.
+
 ### Three data sources (one UI selector)
 
 The top of the dashboard has a selector with three options. **Each pipeline is isolated**: its own Kafka topic,

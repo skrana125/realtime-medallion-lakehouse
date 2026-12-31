@@ -327,6 +327,59 @@ def compute_kpis(
     )
 
 
+@dataclass(frozen=True)
+class Health:
+    """One-line answer to "is it working?". level: ok | info | warning | error | idle."""
+
+    level: str
+    title: str
+    detail: str
+
+
+LAG_WARN_BATCHES = 10
+
+
+def pipeline_health(
+    *,
+    kafka_ok: bool,
+    running: int,
+    total: int,
+    has_data: bool,
+    age_s: float | None,
+    lag_total: int,
+    expects_stream: bool,
+) -> Health:
+    """Summarise broker, processes, freshness and lag. `expects_stream` is True for live feeds, where silence is a
+    problem; for generated or uploaded data the pipeline is quiet until the user sends something."""
+    if not kafka_ok:
+        return Health("error", "Kafka is offline", "The streams cannot read or write until the broker is reachable.")
+    if running == 0:
+        if has_data:
+            return Health(
+                "idle", "Pipeline stopped", f"Showing what it processed earlier. Last event {humanize_age(age_s)}."
+            )
+        return Health("idle", "Ready to start", "Press Start in the sidebar to begin.")
+    if running < total:
+        return Health(
+            "warning",
+            "Pipeline partly running",
+            f"{running} of {total} processes are up. Press Start to launch the rest.",
+        )
+    if age_s is None:
+        return Health("info", "Warming up", "Spark takes a minute or two before the first events show up.")
+    if lag_total >= LAG_WARN_BATCHES:
+        return Health("warning", "Falling behind", f"Silver or Gold is {lag_total} batches behind its input.")
+    if age_s > STALE_AFTER_S:
+        if expects_stream:
+            return Health(
+                "warning",
+                "Feed has gone quiet",
+                f"Last event {humanize_age(age_s)}. The source may be down or rate limited.",
+            )
+        return Health("info", "Waiting for events", f"Last event {humanize_age(age_s)}. Send more from Data input.")
+    return Health("ok", "Healthy", "Events are flowing and every stage is keeping up.")
+
+
 def humanize_age(seconds: float | None) -> str:
     if seconds is None:
         return "no data yet"

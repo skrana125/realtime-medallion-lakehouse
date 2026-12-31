@@ -191,3 +191,26 @@ def test_explain_alert_wording_per_reason():
 def test_csv_export_round_trips():
     df = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
     assert pd.read_csv(__import__("io").BytesIO(dd.to_csv_bytes(df))).equals(df)
+
+
+def _health(**over):
+    base = dict(kafka_ok=True, running=3, total=3, has_data=True, age_s=5.0, lag_total=0, expects_stream=True)
+    return dd.pipeline_health(**{**base, **over})
+
+
+def test_health_reports_the_most_important_problem_first():
+    assert _health(kafka_ok=False, running=0).level == "error"
+    assert _health(running=0, has_data=False).title == "Ready to start"
+    stopped = _health(running=0)
+    assert stopped.level == "idle" and "Last event" in stopped.detail
+    assert _health(running=2).title == "Pipeline partly running"
+    assert _health(age_s=None).title == "Warming up"
+    assert _health(lag_total=dd.LAG_WARN_BATCHES).title == "Falling behind"
+    assert _health().level == "ok"
+
+
+def test_silence_is_a_warning_for_live_feeds_but_normal_for_generated_data():
+    live = _health(age_s=3600, expects_stream=True)
+    assert live.level == "warning" and live.title == "Feed has gone quiet"
+    generated = _health(age_s=3600, expects_stream=False)
+    assert generated.level == "info" and generated.title == "Waiting for events"

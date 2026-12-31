@@ -4,8 +4,6 @@ Each pipeline ("mode") runs as separate OS processes whose PIDs are recorded und
 `<data dir>/modes/<mode>/pids/<name>.pid`; logs go to `.../logs/<name>.log`.
 """
 
-import csv
-import io
 import os
 import socket
 import subprocess
@@ -44,13 +42,46 @@ def pid_file(mode: str, name: str) -> Path:
     return config.mode_dir(mode) / "pids" / f"{name}.pid"
 
 
-def alive_pids() -> set[int]:
-    """PIDs of every running process on this machine."""
+def _pid_alive(pid: int) -> bool:
+    """Whether one process is still running. Asks the OS about that PID only (microseconds); listing every process
+    with `tasklist` took 5 to 120 seconds on a busy Windows machine and stalled every page load."""
+    if pid <= 0:
+        return False
     if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
-        return {int(row[1]) for row in csv.reader(io.StringIO(out)) if len(row) > 1 and row[1].isdigit()}
-    out = subprocess.run(["ps", "-e", "-o", "pid="], capture_output=True, text=True).stdout
-    return {int(tok) for tok in out.split() if tok.isdigit()}
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)  # signal 0 only checks existence on POSIX (never use it on Windows: it terminates)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def alive_pids() -> set[int]:
+    """PIDs of the managed processes (every mode, streams and feed) that are still running."""
+    found = set()
+    for mode in config.MODES:
+        for name in (*STREAM_SCRIPTS, FEED_NAME):
+            pid = _read_pid(mode, name)
+            if pid is not None and _pid_alive(pid):
+                found.add(pid)
+    return found
 
 
 def _read_pid(mode: str, name: str) -> int | None:
