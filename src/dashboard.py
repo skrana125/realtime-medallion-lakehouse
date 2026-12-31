@@ -143,21 +143,12 @@ def pipeline_panel() -> None:
 
 with st.sidebar:
     pipeline_panel()
-    with st.expander("Connection", icon=":material/settings_ethernet:"):
-        st.caption("Kafka")
-        st.code(KAFKA_BOOTSTRAP_SERVERS, language=None)
-        st.caption("Topic")
-        st.code(cfg["topic"], language=None)
-        st.caption("Data folder")
-        st.code(str(mode_dir(mode)), language=None)
-        st.caption("Alert thresholds")
-        st.code(cfg["profile"], language=None)
 
 
 # ------------------------------------------------------------------------------------------ AI settings
 def ai_settings() -> None:
-    """Provider, key and model for alert explanations, in a popover next to where they are used."""
-    with st.popover("AI settings", icon=":material/tune:"):
+    """Provider, key and model for alert explanations, in the sidebar."""
+    with st.expander("AI explanations", icon=":material/auto_awesome:"):
         st.caption("Pick the model provider used to explain alerts. Keys stay in this browser session only.")
         llm_keys: dict[str, str] = st.session_state.setdefault("llm_keys", {})
         llm_models: dict[str, str] = st.session_state.setdefault("llm_models", {})
@@ -218,6 +209,10 @@ def ai_settings() -> None:
                 st.success(f"{spec.label} works: {detail}", icon=":material/check_circle:")
             else:
                 st.error(f"{spec.label}: {detail}", icon=":material/error:")
+
+
+with st.sidebar:
+    ai_settings()
 
 
 # ------------------------------------------------------------------------------------------ live health
@@ -665,7 +660,6 @@ def render_alerts() -> None:
         st.caption(f"Showing {len(shown):,} of {len(alerts):,} recent alerts")
         st.space("stretch")
         st.button("Reset filters", icon=":material/restart_alt:", type="tertiary", on_click=reset_alert_filters)
-        ai_settings()
         st.download_button(
             "CSV",
             data.to_csv_bytes(shown),
